@@ -4,7 +4,9 @@ from collections import deque
 from dataclasses import dataclass
 
 from lightinfer.config import SchedulerConfig
-from lightinfer.memory.hybrid_radix import HybridRadixCache
+from lightinfer.memory.radix_cache import RadixCache
+from lightinfer.plugins.builtin.default_policy import DefaultSchedulingPolicy
+from lightinfer.plugins.protocols import SchedulingPolicy
 from lightinfer.runtime.request import Request, RequestStatus
 
 
@@ -20,15 +22,17 @@ class ScheduledBatch:
 
 
 class Scheduler:
-    """Continuous Batching + Chunked Prefill (16384) + PD-interleaved scheduler."""
+    """Continuous Batching + Chunked Prefill (16384) mechanics with pluggable SchedulingPolicy."""
 
     def __init__(
         self,
         cfg: SchedulerConfig,
-        radix_cache: HybridRadixCache | None = None,
+        radix_cache: RadixCache | None = None,
+        policy: SchedulingPolicy | None = None,
     ) -> None:
         self.cfg = cfg
         self.radix_cache = radix_cache
+        self.policy: SchedulingPolicy = policy or DefaultSchedulingPolicy()
         self.waiting: deque[Request] = deque()
         self.prefilling: list[Request] = []
         self.decoding: list[Request] = []
@@ -38,9 +42,8 @@ class Scheduler:
         if self.radix_cache is not None and self.cfg.enable_radix_cache:
             match = self.radix_cache.match_prefix(req.prompt_token_ids)
             if match.matched_tokens > 0:
-                # Leave at least 1 token to run forward and produce the first output token
                 usable = min(match.matched_tokens, max(0, req.prompt_len - 1))
-                req.page_table.dsa_pages.extend(match.dsa_pages)
+                req.page_table.dsa_pages.extend(match.accumulated_handles.get("dsa_kv", []))
                 req.page_table.num_cached_tokens = usable
                 req.page_table.num_computed_tokens = usable
         self.waiting.append(req)
@@ -60,15 +63,15 @@ class Scheduler:
 
         has_prefill = len(self.prefilling) > 0
         has_decode = len(self.decoding) > 0
-
         if not has_prefill and not has_decode:
             return ScheduledBatch(phase="idle", requests=[], token_chunks=[])
 
-        run_prefill = has_prefill and (
-            not has_decode or self._steps_since_prefill >= self.cfg.prefill_decode_interval
-        )
-
-        if run_prefill:
+        if self.policy.should_run_prefill(
+            has_prefill=has_prefill,
+            has_decode=has_decode,
+            steps_since_prefill=self._steps_since_prefill,
+            prefill_decode_interval=self.cfg.prefill_decode_interval,
+        ):
             budget = self.cfg.chunked_prefill_size
             chosen: list[Request] = []
             chunks: list[tuple[int, int]] = []
@@ -89,7 +92,6 @@ class Scheduler:
         return ScheduledBatch(phase="decode", requests=list(self.decoding), token_chunks=[])
 
     def commit_prefill(self, batch: ScheduledBatch) -> None:
-        still_prefilling: list[Request] = []
         done_ids = set()
         for req, (_, take) in zip(batch.requests, batch.token_chunks):
             req.page_table.num_computed_tokens += take
@@ -97,10 +99,7 @@ class Scheduler:
                 req.status = RequestStatus.DECODING
                 self.decoding.append(req)
                 done_ids.add(req.req_id)
-        for req in self.prefilling:
-            if req.req_id not in done_ids:
-                still_prefilling.append(req)
-        self.prefilling = still_prefilling
+        self.prefilling = [r for r in self.prefilling if r.req_id not in done_ids]
 
     def commit_decode(self, new_tokens: dict[str, list[int]]) -> list[Request]:
         finished: list[Request] = []

@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Literal
+
+from lightinfer.config import EngineConfig
+
+ShardPolicy = Literal["replicated", "col", "row", "expert"]
+
+
+@dataclass(frozen=True)
+class WeightSpec:
+    """Declarative mapping from safetensors weight key(s) to runtime tensor & TP sharding."""
+
+    key: str
+    shape: tuple[int, ...]
+    dtype: str  # "fp8_e4m3" | "bf16" | "fp32"
+    shard: ShardPolicy = "replicated"
+    has_fp8_scale: bool = False
+    scale_key: str | None = None
+    pack_group: str | None = None  # e.g. "w13" to fuse gate_proj + up_proj on load
+
+
+@dataclass(frozen=True)
+class StateSpec:
+    """Declarative state requirement bound to a registered StateManager plugin."""
+
+    name: str
+    manager_kind: str  # e.g. "dsa_kv" | "kda_state" | custom plugin name
+    layer_indices: tuple[int, ...]
+    supports_prefix_cache: bool = True
+    supports_spec_rollback: bool = True
+
+
+@dataclass
+class ModelSpec:
+    """Level-1 declarative model description compiled by lightinfer.compiler."""
+
+    model_type: str
+    num_layers: int
+    hidden_size: int
+    vocab_size: int
+    weights: list[WeightSpec] = field(default_factory=list)
+    states: list[StateSpec] = field(default_factory=list)
+    # Builder callback emitting the MacroGraph for compiler lowering & codegen
+    build_graph: Callable[[EngineConfig], object] | None = None
+
+
+_SPEC_REGISTRY: dict[str, Callable[[EngineConfig], ModelSpec]] = {}
+
+
+def register_model_spec(
+    model_type: str,
+) -> Callable[[Callable[[EngineConfig], ModelSpec]], Callable[[EngineConfig], ModelSpec]]:
+    def decorator(fn: Callable[[EngineConfig], ModelSpec]) -> Callable[[EngineConfig], ModelSpec]:
+        _SPEC_REGISTRY[model_type] = fn
+        return fn
+
+    return decorator
+
+
+def build_model_spec(cfg: EngineConfig) -> ModelSpec:
+    model_type = cfg.model.model_type
+    if model_type not in _SPEC_REGISTRY:
+        raise KeyError(
+            f"ModelSpec '{model_type}' is not registered (available: {sorted(_SPEC_REGISTRY)})"
+        )
+    return _SPEC_REGISTRY[model_type](cfg)
+
+
+def list_model_specs() -> list[str]:
+    return sorted(_SPEC_REGISTRY.keys())

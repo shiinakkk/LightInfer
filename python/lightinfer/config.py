@@ -19,20 +19,34 @@ class ModelConfig:
     # 3:1 hybrid layout: [3x KDA + 1x DSA] repeated + final KDA => 34 KDA + 11 DSA
     dsa_layer_indices: tuple[int, ...] = (3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43)
     num_dense_layers: int = 3
+    intermediate_size: int = 12288
     n_routed_experts: int = 288
     n_shared_experts: int = 1
     num_experts_per_tok: int = 8
-    moe_intermediate_size: int = 2304
+    moe_intermediate_size: int = 2048
+    routed_scaling_factor: float = 2.5
+    swiglu_limit: float = 10.0
+    rms_norm_eps: float = 1e-5
     num_mhc_streams: int = 4
+    hc_sinkhorn_iters: int = 20
     num_nextn_predict_layers: int = 1
     max_position_embeddings: int = 1048576
+    eos_token_ids: tuple[int, ...] = (154820, 154827, 154829)
     quant_method: str = "fp8"
     fp8_block_size: tuple[int, int] = (128, 128)
-    # MLA / DSA & KDA dims (refined from HF config.json on load)
+    # MLA / DSA & KDA dims (verified from /mnt/develop/models/GLM-5.3-Flash/config.json)
+    mla_nope: bool = True
+    q_lora_rank: int = 1536
     kv_lora_rank: int = 512
-    qk_rope_head_dim: int = 64
+    qk_nope_head_dim: int = 256
+    qk_rope_head_dim: int = 0
+    v_head_dim: int = 256
+    index_topk: int = 2048
+    index_n_heads: int = 32
     index_head_dim: int = 128
+    index_kpool: int = 4
     kda_head_dim: int = 128
+    short_conv_kernel_size: int = 4
 
     @property
     def num_dsa_layers(self) -> int:
@@ -128,4 +142,7 @@ class EngineConfig:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     spec: SpecConfig = field(default_factory=SpecConfig)
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
+    plugins: list[str] = field(default_factory=list)
+    scheduling_policy: str = "default"
+    dump_generated_dir: str | None = None
     use_dummy_weights: bool = False
