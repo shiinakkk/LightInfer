@@ -1,0 +1,52 @@
+# Declarative ModelSpec for GLM-5.3-Flash (320B-A18B, FP8)
+# Verified against /mnt/develop/models/GLM-5.3-Flash/{config.json, model.safetensors.index.json}
+# 45 backbone layers: 34x KDA (BF16) + 11x DSA (FP8 MLA + BF16 Indexer), 4-stream mHC, 3 Dense + 42 MoE
+
+model_type: glm5_next
+num_layers: 45
+hidden_size: 4096
+vocab_size: 154880
+rms_norm_eps: 1.0e-5
+weight_quant: fp8_e4m3
+
+layer_prefix: "model.language_model.layers.{i}"
+embed_weight: "model.language_model.embed_tokens.weight"
+final_norm_weight: "model.language_model.norm.weight"
+lm_head_weight: "lm_head.weight"
+
+residual:
+  kind: mhc4
+  sinkhorn_iters: 20
+
+attention:
+  default: kda
+  dsa_layers: [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43]
+  kda:
+    num_heads: 64
+    head_dim: 128
+    short_conv_k: 4
+    weight_quant: bf16
+  dsa:
+    num_heads: 64
+    q_lora_rank: 1536
+    kv_lora_rank: 512
+    qk_nope_head_dim: 256
+    v_head_dim: 256
+    mla_nope: true
+    index_topk: 2048
+    index_n_heads: 32
+    index_head_dim: 128
+    index_kpool: 4
+
+ffn:
+  first_k_dense_replace: 3
+  dense:
+    intermediate_size: 12288
+    swiglu_limit: 10.0
+  moe:
+    n_routed_experts: 288
+    n_shared_experts: 1
+    topk: 8
+    moe_intermediate_size: 2048
+    routed_scaling_factor: 2.5
+    swiglu_limit: 10.0

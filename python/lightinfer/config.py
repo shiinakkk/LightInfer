@@ -134,6 +134,24 @@ class CudaGraphConfig:
     prefill_max_tokens: int = 8192
 
 
+@dataclass(frozen=True)
+class ForceFuseSpec:
+    """Explicitly force a contiguous sequence of IR node names into a target LightOps fused op."""
+
+    nodes: tuple[str, ...]
+    target: str
+
+
+@dataclass
+class FusionConfig:
+    """User-controlled fusion overrides for accuracy bisection, A/B profiling, and layer pinning."""
+
+    disable_fusions: list[str] = field(default_factory=list)  # ["*"] disables all auto fusions
+    only_fusions: list[str] | None = None                     # Whitelist mode when not None
+    no_fuse_nodes: list[str] = field(default_factory=list)    # fnmatch globs, e.g. ["l0_*", "l44_*"]
+    force_fusions: list[ForceFuseSpec] = field(default_factory=list)
+
+
 @dataclass
 class EngineConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -142,6 +160,7 @@ class EngineConfig:
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     spec: SpecConfig = field(default_factory=SpecConfig)
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
+    fusion: FusionConfig = field(default_factory=FusionConfig)
     plugins: list[str] = field(default_factory=list)
     scheduling_policy: str = "default"
     dump_generated_dir: str | None = None

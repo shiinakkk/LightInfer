@@ -6,17 +6,29 @@ from typing import Literal
 
 from lightinfer.config import EngineConfig
 
-ShardPolicy = Literal["replicated", "col", "row", "expert"]
+WeightRole = Literal[
+    "replicated",
+    "attn_col",
+    "attn_row",
+    "dense_col",
+    "dense_row",
+    "moe_expert_col",
+    "moe_expert_row",
+]
 
 
 @dataclass(frozen=True)
 class WeightSpec:
-    """Declarative mapping from safetensors weight key(s) to runtime tensor & TP sharding."""
+    """Declarative mapping from safetensors weight key(s) to logical role & packing rules.
+
+    Sharding ('col' | 'row' | 'expert' | 'replicated') is NOT hardcoded here; it is derived
+    dynamically by `ParallelismPass` from `role` + `ParallelConfig` (TP / TP+EP / DEP).
+    """
 
     key: str
     shape: tuple[int, ...]
     dtype: str  # "fp8_e4m3" | "bf16" | "fp32"
-    shard: ShardPolicy = "replicated"
+    role: WeightRole = "replicated"
     has_fp8_scale: bool = False
     scale_key: str | None = None
     pack_group: str | None = None  # e.g. "w13" to fuse gate_proj + up_proj on load

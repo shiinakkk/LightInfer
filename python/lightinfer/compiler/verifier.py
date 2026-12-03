@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from lightinfer.compiler.ir import MacroGraph
+from lightinfer.compiler.parallelism import resolve_weight_shard
 from lightinfer.config import EngineConfig
 from lightinfer.specs.base import ModelSpec
 
@@ -39,9 +40,15 @@ def verify_model_spec(
     errors: list[str] = []
     warnings: list[str] = []
     tp = cfg.parallel.tp_size
+    ep = cfg.parallel.ep_size
     fp8_block = cfg.model.fp8_block_size[0]
 
-    # 1. Expected keys & TP / FP8 alignment invariants
+    if ep > 1 and cfg.model.n_routed_experts % ep != 0:
+        errors.append(
+            f"n_routed_experts ({cfg.model.n_routed_experts}) not divisible by ep_size ({ep})"
+        )
+
+    # 1. Expected keys & dynamic TP / EP / FP8 alignment invariants
     expected_keys: set[str] = set()
     for w in spec.weights:
         if w.key in expected_keys:
@@ -57,16 +64,17 @@ def verify_model_spec(
                     f"FP8 weight '{w.key}' shape {w.shape} not aligned to block {fp8_block}"
                 )
 
+        shard = resolve_weight_shard(w.role, cfg)
         if tp > 1 and len(w.shape) >= 2:
-            if w.shard == "col" and w.shape[0] % tp != 0:
+            if shard == "col" and w.shape[0] % tp != 0:
                 errors.append(f"Col-sharded '{w.key}' dim0={w.shape[0]} not divisible by tp={tp}")
-            if w.shard == "row" and w.shape[1] % tp != 0:
+            if shard == "row" and w.shape[1] % tp != 0:
                 errors.append(f"Row-sharded '{w.key}' dim1={w.shape[1]} not divisible by tp={tp}")
-            if w.has_fp8_scale and w.shard == "col" and (w.shape[0] // tp) % fp8_block != 0:
+            if w.has_fp8_scale and shard == "col" and (w.shape[0] // tp) % fp8_block != 0:
                 errors.append(
                     f"Col-sharded FP8 '{w.key}' per-rank dim0={w.shape[0] // tp} not divisible by {fp8_block}"
                 )
-            if w.has_fp8_scale and w.shard == "row" and (w.shape[1] // tp) % fp8_block != 0:
+            if w.has_fp8_scale and shard == "row" and (w.shape[1] // tp) % fp8_block != 0:
                 errors.append(
                     f"Row-sharded FP8 '{w.key}' per-rank dim1={w.shape[1] // tp} not divisible by {fp8_block}"
                 )

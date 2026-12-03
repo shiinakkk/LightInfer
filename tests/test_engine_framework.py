@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import lightops
 
-from lightinfer import EngineConfig, LightEngine
+from lightinfer import EngineConfig, ForceFuseSpec, FusionConfig, LightEngine, ParallelConfig
 from lightinfer.compiler import compile_model_spec, verify_model_spec
 from lightinfer.config import MemoryConfig, SchedulerConfig
 from lightinfer.ipc.protocol import (
@@ -19,7 +21,7 @@ from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
 from lightinfer.plugins.builtin.kda_state import KDAStateManager
 from lightinfer.runtime.request import Request, RequestStatus, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
-from lightinfer.specs import build_model_spec
+from lightinfer.specs import build_model_spec, load_model_spec_from_yaml
 
 
 def test_glm5_next_spec_0gpu_static_verification() -> None:
@@ -166,3 +168,110 @@ def test_ipc_and_engine_bootstrap(tmp_path: Path) -> None:
     assert (tmp_path / "generated_glm5_next_forward.py").exists()
     assert engine.worker.runner.speculator is not None
     assert engine.worker.runner.speculator.num_verify_tokens == 6
+
+
+def test_parallelism_pass_switches_tp_to_dep_and_fuses_mega_moe() -> None:
+    # Same GLM-5.3-Flash spec, zero spec changes -> switch from TP=4 to DEP4 (DP=4, EP=4)
+    dep_cfg = EngineConfig(parallel=ParallelConfig(tp_size=1, dp_size=4, ep_size=4))
+    spec = build_model_spec(dep_cfg)
+    artifact = compile_model_spec(spec, dep_cfg)
+
+    prefill_ops = {n.target_lightop for n in artifact.phase_graphs["prefill"].nodes}
+    decode_ops = {n.target_lightop for n in artifact.phase_graphs["decode"].nodes}
+
+    # DEP4: zero tp_allreduce anywhere!
+    assert "tp_allreduce" not in prefill_ops
+    assert "tp_allreduce" not in decode_ops
+    # Prefill stays unfused 5-op EP chain; Decode auto-matches 5-op mega_fp8_moe_ep!
+    assert {"ep_dispatch", "fp8_grouped_gemm_contiguous", "ep_combine"}.issubset(prefill_ops)
+    assert "mega_fp8_moe_ep" not in prefill_ops
+    assert "mega_fp8_moe_ep" in decode_ops
+    assert "ep_dispatch" not in decode_ops
+
+
+def test_manual_fusion_controls_disable_no_fuse_and_force() -> None:
+    # 1. Blacklist mega_fp8_moe_ep under DEP4 -> falls back to unfused 5-op EP chain
+    cfg_dis = EngineConfig(
+        parallel=ParallelConfig(tp_size=1, dp_size=4, ep_size=4),
+        fusion=FusionConfig(disable_fusions=["mega_fp8_moe_ep"]),
+    )
+    art_dis = compile_model_spec(build_model_spec(cfg_dis), cfg_dis)
+    dec_ops = {n.target_lightop for n in art_dis.phase_graphs["decode"].nodes}
+    assert "mega_fp8_moe_ep" not in dec_ops
+    assert {"ep_dispatch", "fp8_grouped_gemm_masked", "ep_combine"}.issubset(dec_ops)
+
+    # 2. Wildcard no_fuse_nodes=["l0_*"] protects Layer 0 from mhc4_pre+rms_norm fusion while Layer 1 still fuses
+    cfg_pin = EngineConfig(fusion=FusionConfig(no_fuse_nodes=["l0_*"]))
+    art_pin = compile_model_spec(build_model_spec(cfg_pin), cfg_pin)
+    node_names = {n.name for n in art_pin.phase_graphs["decode"].nodes}
+    assert "l0_mhc_attn_pre" in node_names and "l0_input_norm" in node_names
+    assert "l1_mhc_attn_pre__fused_mhc4_pre_norm_fp8_quant" in node_names
+
+    # 3. Explicit force_fusions validates strictly and fails fast on unknown/conflicting targets
+    cfg_bad_force = EngineConfig(
+        fusion=FusionConfig(
+            force_fusions=[ForceFuseSpec(nodes=("l0_mhc_attn_pre", "l0_input_norm"), target="nonexistent_op")]
+        )
+    )
+    with pytest.raises(ValueError, match="not registered in LightOps ISA"):
+        compile_model_spec(build_model_spec(cfg_bad_force), cfg_bad_force)
+
+    cfg_ok_force = EngineConfig(
+        fusion=FusionConfig(
+            disable_fusions=["*"],  # disable all auto fusions, force ONLY layer 0 attn pre+norm
+            force_fusions=[
+                ForceFuseSpec(
+                    nodes=("l0_mhc_attn_pre", "l0_input_norm"),
+                    target="mhc4_pre_norm_fp8_quant",
+                )
+            ],
+        )
+    )
+    art_force = compile_model_spec(build_model_spec(cfg_ok_force), cfg_ok_force)
+    f_names = {n.name for n in art_force.phase_graphs["decode"].nodes}
+    assert "l0_mhc_attn_pre__fused_mhc4_pre_norm_fp8_quant" in f_names
+    assert "l1_mhc_attn_pre" in f_names  # auto fusion was disabled by ["*"]
+
+
+def test_yaml_declarative_spec_frontend(tmp_path: Path) -> None:
+    yaml_file = tmp_path / "mini_hybrid.yaml"
+    yaml_file.write_text(
+        """
+model_type: mini_kda_fp8
+num_layers: 2
+hidden_size: 512
+intermediate_size: 1024
+vocab_size: 32000
+weight_quant: fp8_e4m3
+attention_kind: kda
+ffn_kind: dense
+""",
+        encoding="utf-8",
+    )
+    cfg = EngineConfig(parallel=ParallelConfig(tp_size=2, dp_size=1, ep_size=1))
+    spec = load_model_spec_from_yaml(yaml_file, cfg)
+    artifact = compile_model_spec(spec, cfg)
+    assert "kda_chunk_prefill" in {n.target_lightop for n in artifact.phase_graphs["prefill"].nodes}
+    assert "kda_replayssm_verify" in {n.target_lightop for n in artifact.phase_graphs["verify"].nodes}
+    assert "silu_and_mul_fp8_quant" in {n.target_lightop for n in artifact.phase_graphs["decode"].nodes}
+    assert "tp_allreduce" in {n.target_lightop for n in artifact.phase_graphs["decode"].nodes}
+
+
+def test_glm5_3_flash_yaml_matches_python_spec_exactly() -> None:
+    yaml_path = Path(__file__).resolve().parents[1] / "python" / "lightinfer" / "specs" / "yaml" / "glm5_3_flash.yaml"
+    cfg = EngineConfig()
+    py_spec = build_model_spec(cfg)
+    yaml_spec = load_model_spec_from_yaml(yaml_path, cfg)
+
+    assert yaml_spec.model_type == py_spec.model_type
+    assert yaml_spec.num_layers == py_spec.num_layers == 45
+    assert yaml_spec.states == py_spec.states
+    assert yaml_spec.weights == py_spec.weights
+
+    # Both compile to the exact same lowered/parallelized/fused operator sequence
+    py_art = compile_model_spec(py_spec, cfg)
+    yaml_art = compile_model_spec(yaml_spec, cfg)
+    for phase in ("prefill", "decode", "verify"):
+        py_ops = [(n.name, n.target_lightop) for n in py_art.phase_graphs[phase].nodes]
+        yaml_ops = [(n.name, n.target_lightop) for n in yaml_art.phase_graphs[phase].nodes]
+        assert yaml_ops == py_ops
