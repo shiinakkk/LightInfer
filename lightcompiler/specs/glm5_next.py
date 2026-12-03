@@ -93,10 +93,10 @@ def build_glm5_next_spec(cfg: EngineConfig) -> ModelSpec:
 
     for layer in range(m.num_hidden_layers):
         p = f"model.language_model.layers.{layer}"
-        # 4-stream mHC parameters (FP32)
+        # 4-stream mHC parameters (hc_base/hc_scale FP32, hc_fn [24, 4*H] BF16)
         for sub in ("attn", "ffn"):
             weights.append(_fp32(f"{p}.hc_{sub}_base", (24,)))
-            weights.append(_fp32(f"{p}.hc_{sub}_fn", (24, m.hidden_size)))
+            weights.append(_bf16(f"{p}.hc_{sub}_fn", (24, m.num_mhc_streams * m.hidden_size)))
             weights.append(_fp32(f"{p}.hc_{sub}_scale", (3,)))
         weights.append(_bf16(f"{p}.input_layernorm.weight", (m.hidden_size,)))
         weights.append(_bf16(f"{p}.post_attention_layernorm.weight", (m.hidden_size,)))

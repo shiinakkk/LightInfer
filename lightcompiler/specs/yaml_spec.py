@@ -159,7 +159,7 @@ def load_model_spec_from_yaml(
         if residual_kind == "mhc4":
             for sub in ("attn", "ffn"):
                 weights.append(_fp32(f"{p}.hc_{sub}_base", (24,)))
-                weights.append(_fp32(f"{p}.hc_{sub}_fn", (24, hidden_size)))
+                weights.append(_bf16(f"{p}.hc_{sub}_fn", (24, 4 * hidden_size)))
                 weights.append(_fp32(f"{p}.hc_{sub}_scale", (3,)))
         weights.append(_bf16(f"{p}.input_layernorm.weight", (hidden_size,)))
         weights.append(_bf16(f"{p}.post_attention_layernorm.weight", (hidden_size,)))
