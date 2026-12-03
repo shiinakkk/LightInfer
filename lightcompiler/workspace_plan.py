@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from lightinfer.compiler.ir import MacroGraph
+from lightcompiler.ir import MacroGraph
 from lightinfer.config import EngineConfig
 
 

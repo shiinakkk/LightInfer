@@ -7,7 +7,7 @@ import pytest
 import lightops
 
 from lightinfer import EngineConfig, ForceFuseSpec, FusionConfig, LightEngine, ParallelConfig
-from lightinfer.compiler import compile_model_spec, verify_model_spec
+from lightcompiler import compile_model_spec, verify_model_spec
 from lightinfer.config import MemoryConfig, SchedulerConfig
 from lightinfer.ipc.protocol import (
     GenerateRequestMsg,
@@ -21,7 +21,7 @@ from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
 from lightinfer.plugins.builtin.kda_state import KDAStateManager
 from lightinfer.runtime.request import Request, RequestStatus, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
-from lightinfer.specs import build_model_spec, load_model_spec_from_yaml
+from lightcompiler.specs import build_model_spec, load_model_spec_from_yaml
 
 
 def test_glm5_next_spec_0gpu_static_verification() -> None:
@@ -258,7 +258,7 @@ ffn_kind: dense
 
 
 def test_glm5_3_flash_yaml_matches_python_spec_exactly() -> None:
-    yaml_path = Path(__file__).resolve().parents[1] / "python" / "lightinfer" / "specs" / "yaml" / "glm5_3_flash.yaml"
+    yaml_path = Path(__file__).resolve().parents[1] / "lightcompiler" / "specs" / "yaml" / "glm5_3_flash.yaml"
     cfg = EngineConfig()
     py_spec = build_model_spec(cfg)
     yaml_spec = load_model_spec_from_yaml(yaml_path, cfg)

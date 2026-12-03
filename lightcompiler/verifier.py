@@ -14,10 +14,10 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lightinfer.compiler.ir import MacroGraph
-from lightinfer.compiler.parallelism import resolve_weight_shard
+from lightcompiler.ir import MacroGraph
+from lightcompiler.parallelism import resolve_weight_shard
 from lightinfer.config import EngineConfig
-from lightinfer.specs.base import ModelSpec
+from lightcompiler.specs.base import ModelSpec
 
 
 @dataclass

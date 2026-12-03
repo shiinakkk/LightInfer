@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import lightops
 
-from lightinfer.compiler.fusion import apply_fusion_pass
-from lightinfer.compiler.ir import IRNode, MacroGraph
-from lightinfer.compiler.parallelism import apply_parallelism_pass
+from lightcompiler.fusion import apply_fusion_pass
+from lightcompiler.ir import IRNode, MacroGraph
+from lightcompiler.parallelism import apply_parallelism_pass
 from lightinfer.config import EngineConfig
 
 

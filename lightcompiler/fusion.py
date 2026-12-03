@@ -15,7 +15,7 @@ from collections import Counter
 
 import lightops
 
-from lightinfer.compiler.ir import IRNode, MacroGraph
+from lightcompiler.ir import IRNode, MacroGraph
 from lightinfer.config import EngineConfig
 
 

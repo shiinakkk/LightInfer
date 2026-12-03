@@ -12,7 +12,7 @@ from lightinfer.runtime.overlap import OverlapExecutor
 from lightinfer.runtime.request import Request, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
 from lightinfer.runtime.worker import TPWorker
-from lightinfer.specs.base import build_model_spec
+from lightcompiler.specs.base import build_model_spec
 
 
 class LightEngine:

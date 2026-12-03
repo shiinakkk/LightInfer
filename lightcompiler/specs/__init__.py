@@ -1,4 +1,4 @@
-from lightinfer.specs.base import (
+from lightcompiler.specs.base import (
     ModelSpec,
     StateSpec,
     WeightSpec,
@@ -6,8 +6,8 @@ from lightinfer.specs.base import (
     list_model_specs,
     register_model_spec,
 )
-from lightinfer.specs.yaml_spec import load_model_spec_from_yaml
-from lightinfer.specs import glm5_next  # noqa: F401 - register built-in specs
+from lightcompiler.specs.yaml_spec import load_model_spec_from_yaml
+from lightcompiler.specs import glm5_next  # noqa: F401 - register built-in specs
 
 __all__ = [
     "ModelSpec",

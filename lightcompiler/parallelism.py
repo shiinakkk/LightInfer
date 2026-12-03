@@ -7,7 +7,7 @@ This pass dynamically derives per-weight sharding and inserts the exact LightOps
 
 from __future__ import annotations
 
-from lightinfer.compiler.ir import IRNode, MacroGraph, SymbolicTensor
+from lightcompiler.ir import IRNode, MacroGraph, SymbolicTensor
 from lightinfer.config import EngineConfig
 
 

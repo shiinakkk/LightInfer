@@ -47,7 +47,7 @@ class StateSpec:
 
 @dataclass
 class ModelSpec:
-    """Level-1 declarative model description compiled by lightinfer.compiler."""
+    """Level-1 declarative model description compiled by lightcompiler."""
 
     model_type: str
     num_layers: int

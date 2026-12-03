@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import torch
 
-from lightinfer.compiler.codegen import CompiledModelArtifact
-from lightinfer.compiler.passes import compile_model_spec
+from lightcompiler.codegen import CompiledModelArtifact
+from lightcompiler.passes import compile_model_spec
 from lightinfer.config import EngineConfig
 from lightinfer.plugins.protocols import Speculator, get_speculator
 from lightinfer.runtime.context import ExecContext
 from lightinfer.runtime.cuda_graph import CudaGraphRunner
-from lightinfer.specs.base import ModelSpec, build_model_spec
+from lightcompiler.specs.base import ModelSpec, build_model_spec
 
 
 class ModelRunner:

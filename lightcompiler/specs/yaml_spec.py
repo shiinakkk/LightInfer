@@ -12,9 +12,9 @@ from typing import Any
 
 import yaml
 
-from lightinfer.compiler.ir import MacroGraph, SymbolicTensor
+from lightcompiler.ir import MacroGraph, SymbolicTensor
 from lightinfer.config import EngineConfig
-from lightinfer.specs.base import ModelSpec, StateSpec, WeightSpec
+from lightcompiler.specs.base import ModelSpec, StateSpec, WeightSpec
 
 
 def _fp8(key: str, shape: tuple[int, ...], role: str = "replicated", pack_group: str | None = None) -> WeightSpec:

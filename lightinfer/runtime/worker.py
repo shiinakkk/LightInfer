@@ -5,7 +5,7 @@ import torch
 from lightinfer.config import EngineConfig
 from lightinfer.distributed.parallel_state import init_parallel_state
 from lightinfer.runtime.model_runner import ModelRunner
-from lightinfer.specs.base import ModelSpec
+from lightcompiler.specs.base import ModelSpec
 
 
 class TPWorker:

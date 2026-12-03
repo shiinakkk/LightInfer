@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from lightinfer.compiler.codegen import CompiledModelArtifact, generate_code
-from lightinfer.compiler.ir import MacroGraph
-from lightinfer.compiler.lowering import lower_graph_for_phase
-from lightinfer.compiler.verifier import verify_model_spec
-from lightinfer.compiler.workspace_plan import plan_workspace_bytes
+from lightcompiler.codegen import CompiledModelArtifact, generate_code
+from lightcompiler.ir import MacroGraph
+from lightcompiler.lowering import lower_graph_for_phase
+from lightcompiler.verifier import verify_model_spec
+from lightcompiler.workspace_plan import plan_workspace_bytes
 from lightinfer.config import EngineConfig
 from lightinfer.plugins.protocols import get_ir_passes
-from lightinfer.specs.base import ModelSpec
+from lightcompiler.specs.base import ModelSpec
 
 
 def compile_model_spec(

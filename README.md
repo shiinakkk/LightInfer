@@ -14,20 +14,30 @@ Lightweight, zero-bubble LLM inference engine paired with **`LightOps`**, differ
 
 ```text
 LightInfer/
-├── docs/                              # architecture.md, compiler_and_plugins.md
-├── pyproject.toml
-├── python/lightinfer/
-│   ├── config.py                      # EngineConfig (incl. plugins, dump_generated_dir)
+├── lightcompiler/                     # Offline ModelSpec + Macro-IR Compiler
+│   ├── specs/                         # Level 1: declarative ModelSpecs (glm5_next.py, yaml_spec.py, yaml/)
+│   │   └── yaml/glm5_3_flash.yaml     # Declarative YAML spec for GLM-5.3-Flash
+│   ├── ir.py                          # MacroGraph + fluent builder sugar
+│   ├── verifier.py                    # 0-GPU Static Verifier (safetensors.index.json + FP8 scales + dataflow)
+│   ├── lowering.py                    # Two-level phase lowering (prefill / decode / verify)
+│   ├── parallelism.py                 # ParallelismPass (TP / TP+EP / DEP comm insertion & weight sharding)
+│   ├── fusion.py                      # FusionPass (longest-match-first + manual disable/no_fuse/force controls)
+│   ├── workspace_plan.py              # Static workspace peak-memory planner
+│   ├── passes.py                      # End-to-end compile_model_spec pipeline
+│   └── codegen.py                     # Readable forward_{prefill,decode,verify}.py emitter
+├── lightinfer/                        # Pure online inference runtime
+│   ├── compiled/                      # Compiled runnable model `.py` artifacts emitted by lightcompiler
+│   ├── config.py                      # EngineConfig (ParallelConfig, FusionConfig, plugins, ...)
 │   ├── engine.py                      # Top-level LightEngine microkernel
-│   ├── specs/                         # Level 1: declarative ModelSpecs (glm5_next.py, ...)
-│   ├── compiler/                      # Macro-IR, 0-GPU Static Verifier, Two-Level Lowering, PassPipeline, Codegen
 │   ├── plugins/                       # Level 2: 5 orthogonal protocols, dynamic .py loader, builtin/ plugins
 │   ├── memory/                        # Generic chunk-aligned RadixCache + RequestPageTable
 │   ├── runtime/                       # ExecContext, Request, Scheduler, Overlap, CudaGraph, ModelRunner, TPWorker
-│   ├── distributed/                   # TP/DP process groups + LightOps AllReduce bridge
+│   ├── distributed/                   # TP/DP/EP process groups + LightOps comm bridge
 │   └── ipc/protocol.py                # Compact Frontend <-> Engine IPC protocol
-└── tests/
-    └── test_engine_framework.py       # Compiler, 0-GPU Verifier, Plugin loader, RadixCache, Scheduler & IPC tests
+├── docs/                              # architecture.md, compiler_and_plugins.md
+├── tests/
+│   └── test_engine_framework.py       # Compiler, 0-GPU Verifier, YAML Spec, Parallelism/Fusion, Plugin & Runtime tests
+└── pyproject.toml
 ```
 
 ## Quick Start

@@ -9,9 +9,9 @@ Verified against /mnt/develop/models/GLM-5.3-Flash/{config.json, model.safetenso
 
 from __future__ import annotations
 
-from lightinfer.compiler.ir import MacroGraph, SymbolicTensor
+from lightcompiler.ir import MacroGraph, SymbolicTensor
 from lightinfer.config import EngineConfig
-from lightinfer.specs.base import ModelSpec, StateSpec, WeightSpec, register_model_spec
+from lightcompiler.specs.base import ModelSpec, StateSpec, WeightSpec, register_model_spec
 
 
 def _fp8(key: str, shape: tuple[int, ...], role: str = "replicated", pack_group: str | None = None) -> WeightSpec:

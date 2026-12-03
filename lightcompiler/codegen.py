@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from lightinfer.compiler.ir import MacroGraph
-from lightinfer.specs.base import ModelSpec
+from lightcompiler.ir import MacroGraph
+from lightcompiler.specs.base import ModelSpec
 
 
 @dataclass(frozen=True)
@@ -16,8 +16,13 @@ class CompiledModelArtifact:
     workspace_bytes: int
     forward_source: str
 
-    def dump(self, output_dir: str | Path) -> Path:
-        out = Path(output_dir)
+    def dump(self, output_dir: str | Path | None = None) -> Path:
+        if output_dir is None:
+            from lightinfer.compiled import COMPILED_MODELS_DIR
+
+            out = COMPILED_MODELS_DIR
+        else:
+            out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"generated_{self.model_type}_forward.py"
         path.write_text(self.forward_source, encoding="utf-8")
