@@ -179,8 +179,16 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
             else:
                 a_fp8, a_sc = f"_q_{in_t}", f"_qs_{in_t}"
                 lines.append(f"    {a_fp8}, {a_sc} = _rt.quant_fp8_1x128({in_t})")
+            out_arg = ""
+            if (
+                idx + 1 < len(nodes)
+                and nodes[idx + 1].target_lightop == "tp_allreduce"
+                and nodes[idx + 1].inputs
+                and nodes[idx + 1].inputs[0].name == out_name
+            ):
+                out_arg = f", out=_rt._symm_out(ctx, {a_fp8}.shape[0], weights['{w_key}'].shape[0], ctx.symm_buf.dtype if ctx.symm_buf is not None else {a_fp8}.dtype)"
             lines.append(
-                f"    {out_name} = lightops.ops.fp8_block_gemm({a_fp8}, {a_sc}, weights['{w_key}'], weights['{s_key}'], phase='{phase}')  # {node.name}"
+                f"    {out_name} = lightops.ops.fp8_block_gemm({a_fp8}, {a_sc}, weights['{w_key}'], weights['{s_key}']{out_arg}, phase='{phase}')  # {node.name}"
             )
 
         elif op == "silu_and_mul_fp8_quant":
@@ -242,7 +250,7 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
         elif op == "tp_allreduce":
             lines.append(
                 f"    {out_name} = lightops.ops.tp_allreduce({node.inputs[0].name}, group=ctx.tp_group, "
-                f"symm_buf=ctx.symm_buf, symm_group_name=ctx.symm_group_name, phase='{phase}')  # {node.name}"
+                f"symm_buf=ctx.symm_buf, symm_group_name=ctx.symm_group_name, symm_hdl=ctx.symm_hdl, phase='{phase}')  # {node.name}"
             )
 
         else:
