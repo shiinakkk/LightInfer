@@ -352,10 +352,23 @@ def run_moe_w13_act_w2_shared(
         act_fp8, act_sc = lightops.ops.silu_and_mul_fp8_quant(
             gu, masked_m=masked_m, phase=phase
         )
+        _ = grouped_op
+        if expected_m <= 2:
+            return lightops.ops.moe_fp8_w2_combine(
+                act_fp8,
+                act_sc,
+                w2_all,
+                w2_s_use,
+                topk_ids,
+                topk_weights,
+                slot_pos,
+                shared_out=shared_out,
+                out=_symm_out(ctx, m_tok, h_dim, h_norm.dtype),
+                phase=phase,
+            )
         w2_out = lightops.ops.fp8_grouped_gemm_masked(
             act_fp8, act_sc, w2_all, w2_s_use, masked_m, expected_m=expected_m, phase=phase
         )
-        _ = grouped_op
         return lightops.ops.moe_masked_combine(
             w2_out,
             topk_ids,
