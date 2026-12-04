@@ -287,6 +287,70 @@ def run_dsa_attention(
     )
 
 
+def _get_dual_moe_stream(h_norm: torch.Tensor, phase: str, ctx: Any) -> Any | None:
+    """Return persistent auxiliary CUDA stream for Shared || Routed MoE overlap during decode/verify."""
+    if (
+        phase == "prefill"
+        or not h_norm.is_cuda
+        or ctx is None
+        or not getattr(ctx, "enable_dual_stream_moe", True)
+    ):
+        return None
+    return getattr(ctx, "aux_stream", None)
+
+
+def _run_shared_expert(
+    h_fp8: torch.Tensor,
+    h_scale: torch.Tensor,
+    weights: dict[str, torch.Tensor],
+    p: str,
+    phase: str,
+) -> torch.Tensor:
+    s_gu = lightops.ops.fp8_block_gemm(
+        h_fp8,
+        h_scale,
+        weights[f"{p}.shared_experts.w13.weight"],
+        weights[f"{p}.shared_experts.w13.weight_scale_inv"],
+        phase=phase,
+    )
+    s_act_fp8, s_act_sc = lightops.ops.silu_and_mul_fp8_quant(s_gu, phase=phase)
+    return lightops.ops.fp8_block_gemm(
+        s_act_fp8,
+        s_act_sc,
+        weights[f"{p}.shared_experts.down_proj.weight"],
+        weights[f"{p}.shared_experts.down_proj.weight_scale_inv"],
+        phase=phase,
+    )
+
+
+def launch_shared_expert_async(
+    h_norm: torch.Tensor,
+    weights: dict[str, torch.Tensor],
+    *,
+    layer: int,
+    phase: str,
+    h_fp8: torch.Tensor | None = None,
+    h_scale: torch.Tensor | None = None,
+    ctx: Any = None,
+) -> tuple[torch.Tensor, Any | None]:
+    """Launch shared expert on ctx.aux_stream (CUDA Graph-safe fork) to overlap with Router + Routed MoE."""
+    p = f"model.language_model.layers.{layer}.mlp"
+    if h_fp8 is None or h_scale is None:
+        h_fp8, h_scale = quant_fp8_1x128(h_norm)
+
+    aux_stream = _get_dual_moe_stream(h_norm, phase, ctx)
+    if aux_stream is not None:
+        main_stream = torch.cuda.current_stream(h_norm.device)
+        aux_stream.wait_stream(main_stream)
+        h_fp8.record_stream(aux_stream)
+        h_scale.record_stream(aux_stream)
+        with torch.cuda.stream(aux_stream):
+            shared_out = _run_shared_expert(h_fp8, h_scale, weights, p, phase)
+        return shared_out, aux_stream
+
+    return _run_shared_expert(h_fp8, h_scale, weights, p, phase), None
+
+
 def run_moe_w13_act_w2_shared(
     h_norm: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -300,28 +364,27 @@ def run_moe_w13_act_w2_shared(
     h_scale: torch.Tensor | None = None,
     n_experts: int = 288,
     ctx: Any = None,
+    shared_future: tuple[torch.Tensor, Any | None] | None = None,
 ) -> torch.Tensor:
     """Execute MoE routed experts (grouped FP8 GEMM + SwiGLU) + shared expert via lightops.ops.*."""
     p = f"model.language_model.layers.{layer}.mlp"
     if h_fp8 is None or h_scale is None:
         h_fp8, h_scale = quant_fp8_1x128(h_norm)
 
-    # 1. Shared expert (always active, FP8 block GEMM)
-    s_gu = lightops.ops.fp8_block_gemm(
-        h_fp8,
-        h_scale,
-        weights[f"{p}.shared_experts.w13.weight"],
-        weights[f"{p}.shared_experts.w13.weight_scale_inv"],
-        phase=phase,
-    )
-    s_act_fp8, s_act_sc = lightops.ops.silu_and_mul_fp8_quant(s_gu, phase=phase)
-    shared_out = lightops.ops.fp8_block_gemm(
-        s_act_fp8,
-        s_act_sc,
-        weights[f"{p}.shared_experts.down_proj.weight"],
-        weights[f"{p}.shared_experts.down_proj.weight_scale_inv"],
-        phase=phase,
-    )
+    # 1. Shared expert (already launched asynchronously before Router if shared_future is provided,
+    #    otherwise launched here on aux_stream to overlap with scatter + W13 + SwiGLU).
+    if shared_future is not None:
+        shared_out, aux_stream = shared_future
+    else:
+        shared_out, aux_stream = launch_shared_expert_async(
+            h_norm,
+            weights,
+            layer=layer,
+            phase=phase,
+            h_fp8=h_fp8,
+            h_scale=h_scale,
+            ctx=ctx,
+        )
 
     # 2. Routed experts
     w13_all = weights[f"{p}.experts.w13.weight"]
@@ -354,6 +417,10 @@ def run_moe_w13_act_w2_shared(
         )
         _ = grouped_op
         if expected_m <= 2:
+            if aux_stream is not None:
+                main_stream = torch.cuda.current_stream(dev)
+                main_stream.wait_stream(aux_stream)
+                shared_out.record_stream(main_stream)
             return lightops.ops.moe_fp8_w2_combine(
                 act_fp8,
                 act_sc,
@@ -369,6 +436,10 @@ def run_moe_w13_act_w2_shared(
         w2_out = lightops.ops.fp8_grouped_gemm_masked(
             act_fp8, act_sc, w2_all, w2_s_use, masked_m, expected_m=expected_m, phase=phase
         )
+        if aux_stream is not None:
+            main_stream = torch.cuda.current_stream(dev)
+            main_stream.wait_stream(aux_stream)
+            shared_out.record_stream(main_stream)
         return lightops.ops.moe_masked_combine(
             w2_out,
             topk_ids,
@@ -380,6 +451,10 @@ def run_moe_w13_act_w2_shared(
         )
 
     # Prefill path: ep_dispatch -> active-expert FP8 block GEMM -> ep_combine
+    if aux_stream is not None:
+        main_stream = torch.cuda.current_stream(dev)
+        main_stream.wait_stream(aux_stream)
+        shared_out.record_stream(main_stream)
     dispatched_x, counts, meta = lightops.ops.ep_dispatch(
         h_norm, topk_ids, topk_weights, n_experts, phase=phase
     )

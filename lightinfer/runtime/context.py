@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,8 +34,10 @@ class ExecContext:
     device: torch.device
     workspace: Workspace
     compute_stream: Any = None
+    aux_stream: Any = None
     comm_stream: Any = None
     dma_stream: Any = None
+    enable_dual_stream_moe: bool = True
     tp_group: Any = None
     tp_rank: int = 0
     tp_size: int = 1
@@ -70,13 +73,16 @@ class ExecContext:
         rope_cos = torch.cos(freqs).contiguous()
         rope_sin = torch.sin(freqs).contiguous()
 
+        dual_stream = os.environ.get("LIGHTINFER_DUAL_STREAM_MOE", "1").strip() not in ("0", "false", "False")
         if dev.type == "cuda" and torch.cuda.is_available():
             return cls(
                 device=dev,
                 workspace=ws,
                 compute_stream=torch.cuda.current_stream(dev),
+                aux_stream=torch.cuda.Stream(device=dev),
                 comm_stream=torch.cuda.Stream(device=dev),
                 dma_stream=torch.cuda.Stream(device=dev),
+                enable_dual_stream_moe=dual_stream,
                 tp_group=tp_group,
                 tp_rank=tp_rank,
                 tp_size=tp_size,
@@ -86,6 +92,7 @@ class ExecContext:
         return cls(
             device=dev,
             workspace=ws,
+            enable_dual_stream_moe=dual_stream,
             tp_group=tp_group,
             tp_rank=tp_rank,
             tp_size=tp_size,

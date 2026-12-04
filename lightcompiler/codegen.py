@@ -63,7 +63,7 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
     fp8_twin: dict[str, tuple[str, str]] = {}
     mhc_mix: dict[tuple[int, str], tuple[str, str]] = {}
     # Track MoE routing tensors per layer prefix so expanded MoE nodes chain cleanly
-    moe_route_state: dict[int, tuple[str, str, str]] = {}  # layer -> (inp_name, tw_name, ti_name)
+    moe_route_state: dict[int, tuple[str, str, str, str]] = {}  # layer -> (inp_name, tw_name, ti_name, sh_future)
     skip_nodes: set[int] = set()
 
     nodes = graph.nodes
@@ -214,7 +214,16 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
             scale = float(node.attrs.get("routed_scaling_factor", 2.5))
             rl_v = f"_rl_l{layer}"
             tw_v, ti_v = f"_tw_l{layer}", f"_ti_l{layer}"
-            moe_route_state[layer] = (in_t, tw_v, ti_v)
+            sh_v = f"_sh_l{layer}"
+            moe_route_state[layer] = (in_t, tw_v, ti_v, sh_v)
+            fp8_args = (
+                f", h_fp8={fp8_twin[in_t][0]}, h_scale={fp8_twin[in_t][1]}"
+                if in_t in fp8_twin
+                else ""
+            )
+            lines.append(
+                f"    {sh_v} = _rt.launch_shared_expert_async({in_t}, weights, layer={layer}, phase='{phase}', ctx=ctx{fp8_args})"
+            )
             lines.append(
                 f"    {rl_v} = lightops.ops.bf16_gemm({in_t}, weights['{gate_w}'], phase='{phase}')"
             )
@@ -225,7 +234,7 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
 
         elif op in ("fp8_grouped_gemm_contiguous", "fp8_grouped_gemm_masked") and node.name.endswith("_w13"):
             layer = int(node.attrs.get("layer", 0))
-            in_t, tw_v, ti_v = moe_route_state[layer]
+            in_t, tw_v, ti_v, sh_v = moe_route_state[layer]
             n_exp = int(node.attrs.get("n_experts", 288))
             # Fold the immediately following silu_and_mul_fp8_quant and _w2 nodes of this MoE block
             final_out = out_name
@@ -244,7 +253,7 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
             )
             lines.append(
                 f"    {final_out} = _rt.run_moe_w13_act_w2_shared({in_t}, {tw_v}, {ti_v}, weights, "
-                f"layer={layer}, grouped_op=lightops.ops.{op}, phase='{phase}', n_experts={n_exp}, ctx=ctx{fp8_args})  # {node.name}"
+                f"layer={layer}, grouped_op=lightops.ops.{op}, phase='{phase}', n_experts={n_exp}, ctx=ctx, shared_future={sh_v}{fp8_args})  # {node.name}"
             )
 
         elif op == "tp_allreduce":
