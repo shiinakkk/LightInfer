@@ -16,13 +16,8 @@ FP8_E4M3_MAX = 448.0
 
 
 def quant_fp8_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dynamic per-token 1x128 FP8 E4M3 quantization for FP8 GEMM activations."""
-    m, k = x.shape
-    x_g = x.float().view(m, k // 128, 128)
-    amax = x_g.abs().amax(dim=-1).clamp(min=1e-12)
-    scale = amax / FP8_E4M3_MAX
-    q = (x_g / scale.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).view(m, k).to(torch.float8_e4m3fn)
-    return q.contiguous(), scale.contiguous()
+    """Dynamic per-token 1x128 FP8 E4M3 quantization via LightOps CUDA/Reference kernel."""
+    return lightops.ops.fp8_dynamic_quant(x)
 
 
 def run_kda_attention(
@@ -41,9 +36,22 @@ def run_kda_attention(
     t_len = h_norm.shape[0]
     kda_layer_idx = kda_state.layer_to_slot[layer]
 
-    q_lin = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.q_proj.weight"], phase=phase)
-    k_lin = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.k_proj.weight"], phase=phase)
-    v_lin = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.v_proj.weight"], phase=phase)
+    qkvfgb_key = f"{p}.qkvfgb_proj.weight"
+    if qkvfgb_key in weights:
+        fused = lightops.ops.bf16_gemm(h_norm, weights[qkvfgb_key], phase=phase)
+        splits = weights.meta[f"{p}.qkvfgb_splits"]
+        q_lin, k_lin, v_lin, fa, ga, b_gate = fused.split(splits, dim=-1)
+        q_lin = q_lin.contiguous()
+        k_lin = k_lin.contiguous()
+        v_lin = v_lin.contiguous()
+        b_gate = b_gate.contiguous()
+    else:
+        q_lin = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.q_proj.weight"], phase=phase)
+        k_lin = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.k_proj.weight"], phase=phase)
+        v_lin = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.v_proj.weight"], phase=phase)
+        fa = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.f_a_proj.weight"], phase=phase)
+        ga = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.g_a_proj.weight"], phase=phase)
+        b_gate = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.b_proj.weight"], phase=phase)
 
     conv_q = kda_state.conv_q_buffer[kda_layer_idx]
     conv_k = kda_state.conv_k_buffer[kda_layer_idx]
@@ -92,10 +100,8 @@ def run_kda_attention(
     h_local = weights[f"{p}.A_log"].shape[0]
     head_dim = q_c.shape[-1] // h_local
 
-    # Low-rank forget gate `a` and scalar beta gate `b`
-    fa = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.f_a_proj.weight"], phase=phase)
-    a = lightops.ops.bf16_gemm(fa, weights[f"{p}.f_b_proj.weight"], phase=phase)
-    b_gate = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.b_proj.weight"], phase=phase)
+    # Low-rank forget gate `a` (fa, ga, b_gate already computed in fused qkvfgb_proj!)
+    a = lightops.ops.bf16_gemm(fa.contiguous(), weights[f"{p}.f_b_proj.weight"], phase=phase)
 
     q_3d = q_c.view(t_len, h_local, head_dim)
     k_3d = k_c.view(t_len, h_local, head_dim)
@@ -128,8 +134,7 @@ def run_kda_attention(
 
     # Per-head RMSNorm + low-rank sigmoid output gate
     o_normed = lightops.ops.rms_norm(o, weights[f"{p}.o_norm.weight"], eps=1e-5, phase=phase)
-    ga = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.g_a_proj.weight"], phase=phase)
-    g = torch.sigmoid(lightops.ops.bf16_gemm(ga, weights[f"{p}.g_b_proj.weight"], phase=phase).float()).to(o.dtype)
+    g = torch.sigmoid(lightops.ops.bf16_gemm(ga.contiguous(), weights[f"{p}.g_b_proj.weight"], phase=phase).float()).to(o.dtype)
     o_gated = (o_normed.reshape(t_len, h_local * head_dim) * g).contiguous()
     return lightops.ops.bf16_gemm(o_gated, weights[f"{p}.o_proj.weight"], phase=phase)
 
@@ -227,16 +232,34 @@ def run_dsa_attention(
     )
 
     # 5. Absorbed MLA: Q_absorbed = Q_nope @ W_uk -> Sparse MLA -> O @ W_uv -> O_proj
-    w_uk = weights[f"{p}.w_uk"]  # [H_local, qk_nope, kv_lora]
-    w_uv = weights[f"{p}.w_uv"]  # [H_local, v_dim, kv_lora]
-    h_local, qk_dim, _ = w_uk.shape
+    w_uk = weights[f"{p}.w_uk"]      # [H_local, qk_nope, kv_lora]
+    w_uk_t = weights.get(f"{p}.w_uk_t")  # [H_local, kv_lora, qk_nope]
+    w_uv = weights[f"{p}.w_uv"]      # [H_local, v_dim, kv_lora]
+    h_local, qk_dim, kv_lora = w_uk.shape
     v_dim = w_uv.shape[1]
-    q_nope_3d = q_nope.view(t_len, h_local, qk_dim)
-    q_absorbed = torch.einsum("thd,hdl->thl", q_nope_3d.float(), w_uk.float()).to(h_norm.dtype).contiguous()
+    q_nope_3d = q_nope.view(t_len, h_local, qk_dim).contiguous()
 
-    sm_scale = 1.0 / math.sqrt(float(qk_dim))
-    o_latent = mla_op(q_absorbed, kv_cache, topk_slots, sm_scale=sm_scale, workspace=ctx.workspace, phase=phase)
-    o_heads = torch.einsum("thl,hvl->thv", o_latent.float(), w_uv.float()).to(h_norm.dtype).reshape(t_len, h_local * v_dim)
+    if (
+        h_norm.is_cuda
+        and w_uk_t is not None
+        and (qk_dim & 7) == 0
+        and (kv_lora & 7) == 0
+        and hasattr(torch.ops, "_lightops_C")
+        and hasattr(torch.ops._lightops_C, "bf16_head_gemm_nt")
+    ):
+        q_absorbed = torch.empty((t_len, h_local, kv_lora), dtype=h_norm.dtype, device=h_norm.device)
+        torch.ops._lightops_C.bf16_head_gemm_nt(q_nope_3d, w_uk_t, q_absorbed)
+        sm_scale = 1.0 / math.sqrt(float(qk_dim))
+        o_latent = mla_op(q_absorbed, kv_cache, topk_slots, sm_scale=sm_scale, workspace=ctx.workspace, phase=phase)
+        o_heads_3d = torch.empty((t_len, h_local, v_dim), dtype=h_norm.dtype, device=h_norm.device)
+        torch.ops._lightops_C.bf16_head_gemm_nt(o_latent.contiguous(), w_uv, o_heads_3d)
+        o_heads = o_heads_3d.reshape(t_len, h_local * v_dim)
+    else:
+        q_absorbed = torch.einsum("thd,hdl->thl", q_nope_3d.float(), w_uk.float()).to(h_norm.dtype).contiguous()
+        sm_scale = 1.0 / math.sqrt(float(qk_dim))
+        o_latent = mla_op(q_absorbed, kv_cache, topk_slots, sm_scale=sm_scale, workspace=ctx.workspace, phase=phase)
+        o_heads = torch.einsum("thl,hvl->thv", o_latent.float(), w_uv.float()).to(h_norm.dtype).reshape(t_len, h_local * v_dim)
+
     o_fp8, o_scale = quant_fp8_1x128(o_heads)
     return lightops.ops.fp8_block_gemm(
         o_fp8, o_scale, weights[f"{p}.o_proj.weight"], weights[f"{p}.o_proj.weight_scale_inv"], phase=phase
@@ -288,34 +311,16 @@ def run_moe_w13_act_w2_shared(
     g_exp = w13_all.shape[0]
     dev = h_norm.device
 
-    # Graph-safe Masked Grouped FP8 GEMM path for decode/verify (zero host sync, zero Python loops!)
+    # Graph-safe Masked Grouped FP8 GEMM path for decode/verify:
+    # Zero memset of [G, M_max, H], active-only SwiGLU, fused combine + shared residual!
     if phase != "prefill" and (w13_all.shape[1] % 128 == 0 and w2_all.shape[2] % 128 == 0):
         m_max = max(16, ((m_tok + 15) // 16) * 16)
         k_top = topk_ids.shape[1]
-        a_fp8 = torch.zeros((g_exp, m_max, h_dim), dtype=torch.float8_e4m3fn, device=dev)
-        a_sc = torch.ones((g_exp, m_max, h_dim // 128), dtype=torch.float32, device=dev)
-        masked_m = torch.zeros((g_exp,), dtype=torch.int32, device=dev)
+        expected_m = 1 if m_tok == 1 else max(1, (m_tok * k_top + g_exp - 1) // g_exp)
 
-        if m_tok == 1:
-            e_idx = topk_ids[0].long()
-            masked_m.index_fill_(0, e_idx, 1)
-            a_fp8[e_idx, 0] = h_fp8[0]
-            a_sc[e_idx, 0] = h_scale[0]
-            expected_m = 1
-        else:
-            bk = m_tok * k_top
-            flat_e = topk_ids.reshape(-1).long()
-            flat_tok = torch.arange(m_tok, device=dev).unsqueeze(1).expand(m_tok, k_top).reshape(-1)
-            ones_i32 = torch.ones((bk,), dtype=torch.int32, device=dev)
-            masked_m.scatter_add_(0, flat_e, ones_i32)
-            order = torch.argsort(flat_e, stable=True)
-            sorted_e = flat_e[order]
-            sorted_tok = flat_tok[order]
-            offsets = torch.cumsum(masked_m, dim=0) - masked_m
-            pos_in_e = (torch.arange(bk, dtype=torch.int32, device=dev) - offsets[sorted_e]).long()
-            a_fp8[sorted_e, pos_in_e] = h_fp8[sorted_tok]
-            a_sc[sorted_e, pos_in_e] = h_scale[sorted_tok]
-            expected_m = max(1, (bk + g_exp - 1) // g_exp)
+        a_fp8, a_sc, masked_m, slot_pos = lightops.ops.moe_masked_scatter_fp8(
+            h_fp8, h_scale, topk_ids, g_exp, m_max, phase=phase
+        )
 
         w13_s_use = weights[f"{p}.experts.w13.weight_scale_inv"] if expected_m <= 2 else w13_s_all
         w2_s_use = weights[f"{p}.experts.w2.weight_scale_inv"] if expected_m <= 2 else w2_s_all
@@ -323,27 +328,15 @@ def run_moe_w13_act_w2_shared(
             a_fp8, a_sc, w13_all, w13_s_use, masked_m, expected_m=expected_m, phase=phase
         )
         act_fp8, act_sc = lightops.ops.silu_and_mul_fp8_quant(
-            gu.view(g_exp * m_max, -1), phase=phase
+            gu, masked_m=masked_m, phase=phase
         )
-        act_fp8 = act_fp8.view(g_exp, m_max, -1)
-        act_sc = act_sc.view(g_exp, m_max, -1)
         w2_out = lightops.ops.fp8_grouped_gemm_masked(
             act_fp8, act_sc, w2_all, w2_s_use, masked_m, expected_m=expected_m, phase=phase
         )
-
-        if m_tok == 1:
-            e_idx = topk_ids[0].long()
-            routed_out = (w2_out[e_idx, 0].float() * topk_weights[0].float().unsqueeze(-1)).sum(
-                dim=0, keepdim=True
-            ).to(h_norm.dtype)
-        else:
-            sorted_w = topk_weights.reshape(-1)[order].float().unsqueeze(-1)
-            gathered = w2_out[sorted_e, pos_in_e].float() * sorted_w
-            acc = torch.zeros((m_tok, h_dim), dtype=torch.float32, device=dev)
-            acc.index_add_(0, sorted_tok, gathered)
-            routed_out = acc.to(h_norm.dtype)
         _ = grouped_op
-        return shared_out + routed_out
+        return lightops.ops.moe_masked_combine(
+            w2_out, topk_ids, topk_weights, slot_pos, shared_out=shared_out, phase=phase
+        )
 
     # Prefill path: ep_dispatch -> active-expert FP8 block GEMM -> ep_combine
     dispatched_x, counts, meta = lightops.ops.ep_dispatch(

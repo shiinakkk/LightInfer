@@ -38,6 +38,9 @@ class ExecContext:
     tp_group: Any = None
     tp_rank: int = 0
     tp_size: int = 1
+    symm_buf: torch.Tensor | None = None
+    symm_group_name: str | None = None
+    symm_hdl: Any = None
     batch_meta: BatchMeta | None = None
     rope_cos: torch.Tensor | None = None
     rope_sin: torch.Tensor | None = None

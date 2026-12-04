@@ -34,3 +34,22 @@ class TPWorker:
             tp_rank=self.parallel_state.tp_rank,
             tp_size=self.parallel_state.tp_size,
         )
+        if (
+            self.device.type == "cuda"
+            and self.parallel_state.tp_size > 1
+            and cfg.parallel.use_symm_mem_allreduce
+            and self.parallel_state.tp_group is not None
+        ):
+            try:
+                import torch.distributed._symmetric_memory as symm_mem
+
+                max_tok = max(32, cfg.cuda_graph.decode_capture_sizes[-1])
+                sbuf = symm_mem.empty(
+                    (max_tok, cfg.model.hidden_size), dtype=torch.bfloat16, device=self.device
+                )
+                hdl = symm_mem.rendezvous(sbuf, self.parallel_state.tp_group)
+                self.runner.ctx.symm_buf = sbuf
+                self.runner.ctx.symm_group_name = self.parallel_state.tp_group.group_name
+                self.runner.ctx.symm_hdl = hdl
+            except Exception:
+                pass

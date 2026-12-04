@@ -213,7 +213,8 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
 
         elif op == "tp_allreduce":
             lines.append(
-                f"    {out_name} = lightops.ops.tp_allreduce({node.inputs[0].name}, group=ctx.tp_group, phase='{phase}')  # {node.name}"
+                f"    {out_name} = lightops.ops.tp_allreduce({node.inputs[0].name}, group=ctx.tp_group, "
+                f"symm_buf=ctx.symm_buf, symm_group_name=ctx.symm_group_name, phase='{phase}')  # {node.name}"
             )
 
         else:

@@ -146,6 +146,7 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
             h_local = kv_b.shape[0] // (m.qk_nope_head_dim + m.v_head_dim)
             kv_b_3d = kv_b.view(h_local, m.qk_nope_head_dim + m.v_head_dim, m.kv_lora_rank)
             store[f"{p}.self_attn.w_uk"] = kv_b_3d[:, : m.qk_nope_head_dim, :].contiguous()
+            store[f"{p}.self_attn.w_uk_t"] = kv_b_3d[:, : m.qk_nope_head_dim, :].transpose(1, 2).contiguous()
             store[f"{p}.self_attn.w_uv"] = kv_b_3d[:, m.qk_nope_head_dim :, :].contiguous()
 
         # 5. Squeeze KDA conv1d weights [D_local, 1, 4] -> [D_local, 4]
@@ -156,6 +157,21 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
         ):
             if ck in store and store[ck].ndim == 3:
                 store[ck] = store[ck].squeeze(1).contiguous()
+
+        # 6. Generic horizontal projection fusion: pack same-input KDA projections into 1 GEMM
+        #    [q_proj, k_proj, v_proj, f_a_proj, g_a_proj, b_proj] all share input h_norm!
+        kda_keys = (
+            f"{p}.self_attn.q_proj.weight",
+            f"{p}.self_attn.k_proj.weight",
+            f"{p}.self_attn.v_proj.weight",
+            f"{p}.self_attn.f_a_proj.weight",
+            f"{p}.self_attn.g_a_proj.weight",
+            f"{p}.self_attn.b_proj.weight",
+        )
+        if all(k in store for k in kda_keys):
+            tensors = [store.pop(k) for k in kda_keys]
+            store[f"{p}.self_attn.qkvfgb_proj.weight"] = torch.cat(tensors, dim=0).contiguous()
+            store.meta[f"{p}.self_attn.qkvfgb_splits"] = tuple(t.shape[0] for t in tensors)
 
 
 def load_safetensors_weights(
