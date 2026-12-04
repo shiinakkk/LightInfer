@@ -111,13 +111,33 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
                 store[f"{p}.mlp.experts.w13.weight"] = torch.stack(w13_list, dim=0).contiguous()
                 store[f"{p}.mlp.experts.w2.weight"] = torch.stack(w2_list, dim=0).contiguous()
                 if w13_s_list:
-                    store[f"{p}.mlp.experts.w13.weight_scale_inv"] = torch.stack(
-                        w13_s_list, dim=0
-                    ).contiguous()
+                    w13_s = torch.stack(w13_s_list, dim=0).contiguous()
+                    store[f"{p}.mlp.experts.w13.weight_scale_inv"] = w13_s
+                    if w13_s.is_cuda:
+                        try:
+                            import lightops._lightops_C  # noqa: F401
+
+                            g_e, n13, k13 = store[f"{p}.mlp.experts.w13.weight"].shape
+                            k_sf = (k13 // 128 + 3) // 4
+                            sfb = torch.empty((k_sf, g_e * n13), dtype=torch.int32, device=w13_s.device)
+                            torch.ops._lightops_C.pack_sf_ue8m0(w13_s, sfb, True)
+                            store[f"{p}.mlp.experts.w13.sfb_packed"] = sfb
+                        except Exception:
+                            pass
                 if w2_s_list:
-                    store[f"{p}.mlp.experts.w2.weight_scale_inv"] = torch.stack(
-                        w2_s_list, dim=0
-                    ).contiguous()
+                    w2_s = torch.stack(w2_s_list, dim=0).contiguous()
+                    store[f"{p}.mlp.experts.w2.weight_scale_inv"] = w2_s
+                    if w2_s.is_cuda:
+                        try:
+                            import lightops._lightops_C  # noqa: F401
+
+                            g_e, n2, k2 = store[f"{p}.mlp.experts.w2.weight"].shape
+                            k_sf = (k2 // 128 + 3) // 4
+                            sfb = torch.empty((k_sf, g_e * n2), dtype=torch.int32, device=w2_s.device)
+                            torch.ops._lightops_C.pack_sf_ue8m0(w2_s, sfb, True)
+                            store[f"{p}.mlp.experts.w2.sfb_packed"] = sfb
+                        except Exception:
+                            pass
 
         # 4. Pre-split DSA kv_b_proj into w_uk [H_local, qk_nope, kv_lora] & w_uv [H_local, v_dim, kv_lora]
         kv_bk = f"{p}.self_attn.kv_b_proj.weight"

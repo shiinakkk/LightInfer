@@ -278,20 +278,82 @@ def run_moe_w13_act_w2_shared(
         phase=phase,
     )
 
-    # 2. Routed experts via ep_dispatch -> FP8 expert GEMM -> silu_fp8 -> w2 -> ep_combine
+    # 2. Routed experts
+    w13_all = weights[f"{p}.experts.w13.weight"]
+    w13_s_all = weights.get(f"{p}.experts.w13.sfb_packed", weights[f"{p}.experts.w13.weight_scale_inv"])
+    w2_all = weights[f"{p}.experts.w2.weight"]
+    w2_s_all = weights.get(f"{p}.experts.w2.sfb_packed", weights[f"{p}.experts.w2.weight_scale_inv"])
+
+    m_tok, h_dim = h_norm.shape
+    g_exp = w13_all.shape[0]
+    dev = h_norm.device
+
+    # Graph-safe Masked Grouped FP8 GEMM path for decode/verify (zero host sync, zero Python loops!)
+    if phase != "prefill" and (w13_all.shape[1] % 128 == 0 and w2_all.shape[2] % 128 == 0):
+        m_max = max(16, ((m_tok + 15) // 16) * 16)
+        k_top = topk_ids.shape[1]
+        a_fp8 = torch.zeros((g_exp, m_max, h_dim), dtype=torch.float8_e4m3fn, device=dev)
+        a_sc = torch.ones((g_exp, m_max, h_dim // 128), dtype=torch.float32, device=dev)
+        masked_m = torch.zeros((g_exp,), dtype=torch.int32, device=dev)
+
+        if m_tok == 1:
+            e_idx = topk_ids[0].long()
+            masked_m.index_fill_(0, e_idx, 1)
+            a_fp8[e_idx, 0] = h_fp8[0]
+            a_sc[e_idx, 0] = h_scale[0]
+            expected_m = 1
+        else:
+            bk = m_tok * k_top
+            flat_e = topk_ids.reshape(-1).long()
+            flat_tok = torch.arange(m_tok, device=dev).unsqueeze(1).expand(m_tok, k_top).reshape(-1)
+            ones_i32 = torch.ones((bk,), dtype=torch.int32, device=dev)
+            masked_m.scatter_add_(0, flat_e, ones_i32)
+            order = torch.argsort(flat_e, stable=True)
+            sorted_e = flat_e[order]
+            sorted_tok = flat_tok[order]
+            offsets = torch.cumsum(masked_m, dim=0) - masked_m
+            pos_in_e = (torch.arange(bk, dtype=torch.int32, device=dev) - offsets[sorted_e]).long()
+            a_fp8[sorted_e, pos_in_e] = h_fp8[sorted_tok]
+            a_sc[sorted_e, pos_in_e] = h_scale[sorted_tok]
+            expected_m = max(1, (bk + g_exp - 1) // g_exp)
+
+        w13_s_use = weights[f"{p}.experts.w13.weight_scale_inv"] if expected_m <= 2 else w13_s_all
+        w2_s_use = weights[f"{p}.experts.w2.weight_scale_inv"] if expected_m <= 2 else w2_s_all
+        gu = lightops.ops.fp8_grouped_gemm_masked(
+            a_fp8, a_sc, w13_all, w13_s_use, masked_m, expected_m=expected_m, phase=phase
+        )
+        act_fp8, act_sc = lightops.ops.silu_and_mul_fp8_quant(
+            gu.view(g_exp * m_max, -1), phase=phase
+        )
+        act_fp8 = act_fp8.view(g_exp, m_max, -1)
+        act_sc = act_sc.view(g_exp, m_max, -1)
+        w2_out = lightops.ops.fp8_grouped_gemm_masked(
+            act_fp8, act_sc, w2_all, w2_s_use, masked_m, expected_m=expected_m, phase=phase
+        )
+
+        if m_tok == 1:
+            e_idx = topk_ids[0].long()
+            routed_out = (w2_out[e_idx, 0].float() * topk_weights[0].float().unsqueeze(-1)).sum(
+                dim=0, keepdim=True
+            ).to(h_norm.dtype)
+        else:
+            sorted_w = topk_weights.reshape(-1)[order].float().unsqueeze(-1)
+            gathered = w2_out[sorted_e, pos_in_e].float() * sorted_w
+            acc = torch.zeros((m_tok, h_dim), dtype=torch.float32, device=dev)
+            acc.index_add_(0, sorted_tok, gathered)
+            routed_out = acc.to(h_norm.dtype)
+        _ = grouped_op
+        return shared_out + routed_out
+
+    # Prefill path: ep_dispatch -> active-expert FP8 block GEMM -> ep_combine
     dispatched_x, counts, meta = lightops.ops.ep_dispatch(
         h_norm, topk_ids, topk_weights, n_experts, phase=phase
     )
-    n_routed = dispatched_x.shape[0]
-    if n_routed == 0:
+    if dispatched_x.shape[0] == 0:
         return shared_out
 
-    w13_all = weights[f"{p}.experts.w13.weight"]
-    w13_s_all = weights[f"{p}.experts.w13.weight_scale_inv"]
-    w2_all = weights[f"{p}.experts.w2.weight"]
-    w2_s_all = weights[f"{p}.experts.w2.weight_scale_inv"]
-
-    # Active-expert per-slice FP8 block GEMM (exact for arbitrary token counts, zero 128-row pad waste on small M)
+    w13_s_raw = weights[f"{p}.experts.w13.weight_scale_inv"]
+    w2_s_raw = weights[f"{p}.experts.w2.weight_scale_inv"]
     active_e = torch.nonzero(counts > 0, as_tuple=False).reshape(-1).tolist()
     counts_list = counts.tolist()
     w2_out = torch.empty_like(dispatched_x)
@@ -300,10 +362,10 @@ def run_moe_w13_act_w2_shared(
         c = counts_list[e_id]
         x_e = dispatched_x[offset : offset + c]
         x_fp8, x_sc = quant_fp8_1x128(x_e)
-        gu_e = lightops.ops.fp8_block_gemm(x_fp8, x_sc, w13_all[e_id], w13_s_all[e_id], phase=phase)
+        gu_e = lightops.ops.fp8_block_gemm(x_fp8, x_sc, w13_all[e_id], w13_s_raw[e_id], phase=phase)
         act_fp8, act_sc = lightops.ops.silu_and_mul_fp8_quant(gu_e, phase=phase)
         w2_out[offset : offset + c] = lightops.ops.fp8_block_gemm(
-            act_fp8, act_sc, w2_all[e_id], w2_s_all[e_id], phase=phase
+            act_fp8, act_sc, w2_all[e_id], w2_s_raw[e_id], phase=phase
         )
         offset += c
 

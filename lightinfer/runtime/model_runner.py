@@ -63,6 +63,7 @@ class ModelRunner:
         self._req_kda_slot: dict[str, int] = {}
         self._req_dsa_pages: dict[str, list[int]] = {}
         self._req_seq_len: dict[str, int] = {}
+        self._decode_graph_buffers: dict[int, dict[str, Any]] = {}
 
     def load_weights(
         self,
@@ -181,6 +182,66 @@ class ModelRunner:
         return logits
 
     @torch.inference_mode()
+    def capture_decode_graphs(
+        self,
+        batch_sizes: tuple[int, ...] = (1,),
+        *,
+        max_pages: int = 64,
+    ) -> list[int]:
+        """Capture static CUDA Graphs for decode batch sizes (CUDA-only, zero host sync)."""
+        assert self.weights is not None and self.states, "Call load_weights() and init_states() first"
+        if self.device.type != "cuda" or not self.cfg.cuda_graph.enable_decode_graph:
+            return []
+
+        captured: list[int] = []
+        kda_dummy_slot = self.states["kda_state"].num_slots - 1
+        dsa_dummy_page = self.states["dsa_kv"].num_pages - 1
+        page_size = self.cfg.memory.page_size
+        vocab_size = self.cfg.model.vocab_size
+
+        for bs in batch_sizes:
+            static_ids = torch.zeros((bs,), dtype=torch.long, device=self.device)
+            static_pos = torch.zeros((bs,), dtype=torch.int32, device=self.device)
+            static_slot = torch.full((bs,), dsa_dummy_page * page_size, dtype=torch.int32, device=self.device)
+            static_bt = torch.full((bs, max_pages), dsa_dummy_page, dtype=torch.int32, device=self.device)
+            static_seq = torch.ones((bs,), dtype=torch.int32, device=self.device)
+            static_kda = torch.full((bs,), kda_dummy_slot, dtype=torch.int32, device=self.device)
+            static_logits = torch.empty((bs, vocab_size), dtype=torch.bfloat16, device=self.device)
+
+            static_meta = BatchMeta(
+                positions=static_pos,
+                slot_mapping=static_slot,
+                block_table=static_bt,
+                seq_lens=static_seq,
+                kda_cache_indices=static_kda,
+                is_prefill=False,
+            )
+
+            def _capture_fn(
+                _ids=static_ids,
+                _meta=static_meta,
+                _out=static_logits,
+            ) -> None:
+                self.ctx.workspace.reset()
+                self.ctx.batch_meta = _meta
+                logits = self.forward_decode(_ids, self.weights, self.states, self.ctx)
+                _out.copy_(logits)
+
+            self.cuda_graph.capture_decode(bs, _capture_fn)
+            self._decode_graph_buffers[bs] = {
+                "token_ids": static_ids,
+                "positions": static_pos,
+                "slot_mapping": static_slot,
+                "block_table": static_bt,
+                "seq_lens": static_seq,
+                "kda_cache_indices": static_kda,
+                "logits": static_logits,
+                "max_pages": max_pages,
+            }
+            captured.append(bs)
+        return captured
+
+    @torch.inference_mode()
     def decode_step(self, token_id: torch.Tensor, req_id: str = "req0") -> torch.Tensor:
         assert self.weights is not None and self.states, "Call load_weights() and init_states() first"
         ids = token_id.to(self.device, dtype=torch.long).reshape(1)
@@ -190,6 +251,20 @@ class ModelRunner:
 
         kda_slot, pages = self._ensure_req_allocated(req_id, new_len)
         phys_slot = pages[pos // page_size] * page_size + (pos % page_size)
+
+        if self.cuda_graph.has_decode_graph(1) and len(pages) <= self._decode_graph_buffers[1]["max_pages"]:
+            buf = self._decode_graph_buffers[1]
+            buf["token_ids"].copy_(ids)
+            buf["positions"].fill_(pos)
+            buf["slot_mapping"].fill_(phys_slot)
+            buf["block_table"][0, : len(pages)].copy_(
+                torch.tensor(pages, dtype=torch.int32, device=self.device)
+            )
+            buf["seq_lens"].fill_(new_len)
+            buf["kda_cache_indices"].fill_(kda_slot)
+            self.cuda_graph.replay_decode(1)
+            self._req_seq_len[req_id] = new_len
+            return buf["logits"]
 
         self.ctx.workspace.reset()
         self.ctx.batch_meta = BatchMeta(
