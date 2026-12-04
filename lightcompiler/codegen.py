@@ -102,10 +102,38 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
             layer = int(node.attrs.get("layer", 0))
             sub = _subblock_tag(node.name, layer)
             pm, cm = mhc_mix.get((layer, sub), ("_pm_missing", "_cm_missing"))
-            lines.append(
-                f"    {out_name} = lightops.ops.mhc4_post_expand("
-                f"{node.inputs[0].name}, {node.inputs[1].name}, {pm}, {cm}, phase='{phase}')  # {node.name}"
-            )
+            # Generic cross-boundary fusion: mhc4_post_expand (sublayer i) + mhc4_pre_norm_fp8_quant (sublayer i+1)
+            if (
+                idx + 1 < len(nodes)
+                and nodes[idx + 1].target_lightop == "mhc4_pre_norm_fp8_quant"
+                and nodes[idx + 1].inputs
+                and nodes[idx + 1].inputs[0].name == out_name
+            ):
+                nxt = nodes[idx + 1]
+                n_layer = int(nxt.attrs.get("layer", 0))
+                n_sub = _subblock_tag(nxt.name, n_layer)
+                n_out = nxt.outputs[0].name
+                hc_base, hc_fn, hc_scale, norm_w = nxt.weights[0], nxt.weights[1], nxt.weights[2], nxt.weights[3]
+                n_pm, n_cm = f"_pm_l{n_layer}_{n_sub}", f"_cm_l{n_layer}_{n_sub}"
+                n_fp8, n_sc = f"_fp8_{n_out}", f"_sc_{n_out}"
+                mhc_mix[(n_layer, n_sub)] = (n_pm, n_cm)
+                fp8_twin[n_out] = (n_fp8, n_sc)
+                iters = int(nxt.attrs.get("sinkhorn_iters", 20))
+                eps = float(nxt.attrs.get("eps", 1e-5))
+                lines.append(
+                    f"    {out_name}, {n_out}, {n_pm}, {n_cm}, {n_fp8}, {n_sc} = "
+                    f"lightops.ops.mhc4_post_pre_norm_fp8_quant("
+                    f"{node.inputs[0].name}, {node.inputs[1].name}, {pm}, {cm}, "
+                    f"weights['{hc_fn}'], weights['{hc_scale}'], weights['{hc_base}'], weights['{norm_w}'], "
+                    f"sinkhorn_iters={iters}, norm_eps={eps}, quantize_fp8=True, "
+                    f"workspace=ctx.workspace, phase='{phase}')  # {node.name} + {nxt.name}"
+                )
+                skip_nodes.add(idx + 1)
+            else:
+                lines.append(
+                    f"    {out_name} = lightops.ops.mhc4_post_expand("
+                    f"{node.inputs[0].name}, {node.inputs[1].name}, {pm}, {cm}, phase='{phase}')  # {node.name}"
+                )
 
         elif op == "rms_norm":
             w_key = node.weights[0]
