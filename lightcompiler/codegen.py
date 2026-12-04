@@ -180,7 +180,7 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
             tw_v, ti_v = f"_tw_l{layer}", f"_ti_l{layer}"
             moe_route_state[layer] = (in_t, tw_v, ti_v)
             lines.append(
-                f"    {rl_v} = lightops.ops.bf16_gemm({in_t}, weights['{gate_w}'], phase='{phase}').float()"
+                f"    {rl_v} = lightops.ops.bf16_gemm({in_t}, weights['{gate_w}'], phase='{phase}')"
             )
             lines.append(
                 f"    {tw_v}, {ti_v} = lightops.ops.moe_topk_route({rl_v}, bias=weights['{bias_k}'], "
@@ -208,7 +208,7 @@ def _emit_phase_fn(phase: str, graph: MacroGraph, emit_probes: bool) -> str:
             )
             lines.append(
                 f"    {final_out} = _rt.run_moe_w13_act_w2_shared({in_t}, {tw_v}, {ti_v}, weights, "
-                f"layer={layer}, grouped_op=lightops.ops.{op}, phase='{phase}', n_experts={n_exp}{fp8_args})  # {node.name}"
+                f"layer={layer}, grouped_op=lightops.ops.{op}, phase='{phase}', n_experts={n_exp}, ctx=ctx{fp8_args})  # {node.name}"
             )
 
         elif op == "tp_allreduce":

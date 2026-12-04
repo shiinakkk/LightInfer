@@ -20,6 +20,14 @@ def quant_fp8_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return lightops.ops.fp8_dynamic_quant(x)
 
 
+def _symm_out(ctx: Any, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor | None:
+    """Return a zero-copy view of ctx.symm_buf if available so tp_allreduce skips DtoD copy."""
+    buf = getattr(ctx, "symm_buf", None) if ctx is not None else None
+    if buf is not None and buf.dtype == dtype and rows * cols <= buf.numel():
+        return buf.view(-1)[: rows * cols].view(rows, cols)
+    return None
+
+
 def run_kda_attention(
     h_norm: torch.Tensor,
     weights: dict[str, torch.Tensor],
@@ -132,11 +140,17 @@ def run_kda_attention(
     else:
         o = kda_op(q_3d, k_3d, v_3d, a_3d, b_gate, a_log, dt_bias, ssm_buf, meta.kda_cache_indices, phase=phase)
 
-    # Per-head RMSNorm + low-rank sigmoid output gate
-    o_normed = lightops.ops.rms_norm(o, weights[f"{p}.o_norm.weight"], eps=1e-5, phase=phase)
-    g = torch.sigmoid(lightops.ops.bf16_gemm(ga.contiguous(), weights[f"{p}.g_b_proj.weight"], phase=phase).float()).to(o.dtype)
-    o_gated = (o_normed.reshape(t_len, h_local * head_dim) * g).contiguous()
-    return lightops.ops.bf16_gemm(o_gated, weights[f"{p}.o_proj.weight"], phase=phase)
+    # Fused per-head RMSNorm + low-rank sigmoid output gate (5 kernels -> 1!)
+    g_raw = lightops.ops.bf16_gemm(ga.contiguous(), weights[f"{p}.g_b_proj.weight"], phase=phase).view(
+        t_len, h_local, head_dim
+    )
+    o_gated = lightops.ops.rms_norm_gated(
+        o, weights[f"{p}.o_norm.weight"], g_raw, eps=1e-5, phase=phase
+    ).reshape(t_len, h_local * head_dim)
+    o_w = weights[f"{p}.o_proj.weight"]
+    return lightops.ops.bf16_gemm(
+        o_gated, o_w, out=_symm_out(ctx, t_len, o_w.shape[0], o_gated.dtype), phase=phase
+    )
 
 
 def run_dsa_attention(
@@ -161,12 +175,13 @@ def run_dsa_attention(
     if h_fp8 is None or h_scale is None:
         h_fp8, h_scale = quant_fp8_1x128(h_norm)
 
-    # 1. Q LoRA + RMSNorm + Q_b projection
+    # 1. Q LoRA + Fused RMSNorm+FP8Quant + Q_b projection (1 kernel instead of 2!)
     q_a = lightops.ops.fp8_block_gemm(
         h_fp8, h_scale, weights[f"{p}.q_a_proj.weight"], weights[f"{p}.q_a_proj.weight_scale_inv"], phase=phase
     )
-    q_c = lightops.ops.rms_norm(q_a, weights[f"{p}.q_a_layernorm.weight"], eps=1e-5, phase=phase)
-    q_c_fp8, q_c_scale = quant_fp8_1x128(q_c)
+    q_c, q_c_fp8, q_c_scale = lightops.ops.fused_rms_norm_fp8_quant(
+        q_a, weights[f"{p}.q_a_layernorm.weight"], eps=1e-5, phase=phase
+    )
     q_nope = lightops.ops.fp8_block_gemm(
         q_c_fp8, q_c_scale, weights[f"{p}.q_b_proj.weight"], weights[f"{p}.q_b_proj.weight_scale_inv"], phase=phase
     )
@@ -181,19 +196,19 @@ def run_dsa_attention(
     )
     kv_c = lightops.ops.rms_norm(kv_a, weights[f"{p}.kv_a_layernorm.weight"], eps=1e-5, phase=phase)
 
-    # 3. DSA Indexer Q/K + RoPE + Paged KV Write
+    # 3. DSA Indexer Q/K + RoPE + Paged KV Write (0% PyTorch elementwise)
     idx_d = weights[f"{p}.indexer.k_norm.weight"].shape[0]
     idx_h = weights[f"{p}.indexer.weights_proj.weight"].shape[0]
     q_idx = lightops.ops.bf16_gemm(q_c, weights[f"{p}.indexer.wq_b.weight"], phase=phase).view(t_len, idx_h, idx_d)
     k_idx_raw = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.indexer.wk.weight"], phase=phase)
-    k_idx = F.layer_norm(
+    k_idx = lightops.ops.layer_norm(
         k_idx_raw,
-        (idx_d,),
         weights[f"{p}.indexer.k_norm.weight"],
-        weights[f"{p}.indexer.k_norm.bias"],
-        1e-5,
+        bias=weights[f"{p}.indexer.k_norm.bias"],
+        eps=1e-5,
+        phase=phase,
     )
-    idx_w = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.indexer.weights_proj.weight"], phase=phase).float()
+    idx_w = lightops.ops.bf16_gemm(h_norm, weights[f"{p}.indexer.weights_proj.weight"], phase=phase)
 
     kv_cache = dsa_kv.kv_buffer[dsa_layer_idx]
     k_idx_cache = dsa_kv.indexer_buffer[dsa_layer_idx]
@@ -261,8 +276,14 @@ def run_dsa_attention(
         o_heads = torch.einsum("thl,hvl->thv", o_latent.float(), w_uv.float()).to(h_norm.dtype).reshape(t_len, h_local * v_dim)
 
     o_fp8, o_scale = quant_fp8_1x128(o_heads)
+    o_w = weights[f"{p}.o_proj.weight"]
     return lightops.ops.fp8_block_gemm(
-        o_fp8, o_scale, weights[f"{p}.o_proj.weight"], weights[f"{p}.o_proj.weight_scale_inv"], phase=phase
+        o_fp8,
+        o_scale,
+        o_w,
+        weights[f"{p}.o_proj.weight_scale_inv"],
+        out=_symm_out(ctx, t_len, o_w.shape[0], h_norm.dtype),
+        phase=phase,
     )
 
 
@@ -278,6 +299,7 @@ def run_moe_w13_act_w2_shared(
     h_fp8: torch.Tensor | None = None,
     h_scale: torch.Tensor | None = None,
     n_experts: int = 288,
+    ctx: Any = None,
 ) -> torch.Tensor:
     """Execute MoE routed experts (grouped FP8 GEMM + SwiGLU) + shared expert via lightops.ops.*."""
     p = f"model.language_model.layers.{layer}.mlp"
@@ -335,7 +357,13 @@ def run_moe_w13_act_w2_shared(
         )
         _ = grouped_op
         return lightops.ops.moe_masked_combine(
-            w2_out, topk_ids, topk_weights, slot_pos, shared_out=shared_out, phase=phase
+            w2_out,
+            topk_ids,
+            topk_weights,
+            slot_pos,
+            shared_out=shared_out,
+            out=_symm_out(ctx, m_tok, h_dim, h_norm.dtype),
+            phase=phase,
         )
 
     # Prefill path: ep_dispatch -> active-expert FP8 block GEMM -> ep_combine
