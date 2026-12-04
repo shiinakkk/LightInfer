@@ -182,7 +182,7 @@ def load_model_spec_from_yaml(
                         _bf16(f"{p}.self_attn.indexer.k_norm.bias", (index_dim,)),
                         _bf16(f"{p}.self_attn.indexer.weights_proj.weight", (index_heads, hidden_size)),
                         _bf16(f"{p}.self_attn.indexer.index_kpool_compress_ape", (index_kpool, index_dim)),
-                        _bf16(f"{p}.self_attn.indexer.index_kpool_compress_gate", (index_dim,)),
+                        _bf16(f"{p}.self_attn.indexer.index_kpool_compress_gate", (index_dim, hidden_size)),
                     ]
                 )
             else:

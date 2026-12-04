@@ -118,7 +118,7 @@ def build_glm5_next_spec(cfg: EngineConfig) -> ModelSpec:
                     _bf16(f"{p}.self_attn.indexer.k_norm.bias", (m.index_head_dim,)),
                     _bf16(f"{p}.self_attn.indexer.weights_proj.weight", (m.index_n_heads, m.hidden_size)),
                     _bf16(f"{p}.self_attn.indexer.index_kpool_compress_ape", (m.index_kpool, m.index_head_dim)),
-                    _bf16(f"{p}.self_attn.indexer.index_kpool_compress_gate", (m.index_head_dim,)),
+                    _bf16(f"{p}.self_attn.indexer.index_kpool_compress_gate", (m.index_head_dim, m.hidden_size)),
                 ]
             )
         else:

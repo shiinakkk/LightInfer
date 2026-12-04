@@ -10,7 +10,7 @@ from lightinfer.plugins.protocols import register_state_manager
 
 @register_state_manager("dsa_kv")
 class DSAKVStateManager:
-    """Built-in StateManager for 11-layer DSA Paged FP8 E4M3 MLA KV + Indexer Key Cache."""
+    """Built-in StateManager for 11-layer DSA Paged MLA Latent KV + Indexer Key Cache."""
 
     name = "dsa_kv"
 
@@ -22,7 +22,9 @@ class DSAKVStateManager:
         kv_lora_rank: int = 512,
         qk_rope_head_dim: int = 0,
         index_head_dim: int = 128,
-        kv_dtype: torch.dtype = torch.float8_e4m3fn,
+        kv_dtype: torch.dtype = torch.bfloat16,
+        indexer_dtype: torch.dtype = torch.bfloat16,
+        layer_indices: tuple[int, ...] | None = None,
         device: torch.device | str = "cpu",
         allocate_tensors: bool = False,
     ) -> None:
@@ -32,21 +34,26 @@ class DSAKVStateManager:
         self.kv_dim = kv_lora_rank + qk_rope_head_dim
         self.index_head_dim = index_head_dim
         self.kv_dtype = kv_dtype
+        self.indexer_dtype = indexer_dtype
         self.device = torch.device(device)
+        if layer_indices is None:
+            layer_indices = tuple(range(num_dsa_layers))
+        self.layer_indices = tuple(layer_indices)
+        self.layer_to_slot: dict[int, int] = {l: i for i, l in enumerate(self.layer_indices)}
 
         self._free_pages: deque[int] = deque(range(num_pages))
         self.kv_buffer: torch.Tensor | None = None
         self.indexer_buffer: torch.Tensor | None = None
 
-        if allocate_tensors and num_pages > 0:
-            self.kv_buffer = torch.empty(
+        if allocate_tensors and num_pages > 0 and num_dsa_layers > 0:
+            self.kv_buffer = torch.zeros(
                 (num_dsa_layers, num_pages, page_size, self.kv_dim),
                 dtype=kv_dtype,
                 device=self.device,
             )
-            self.indexer_buffer = torch.empty(
+            self.indexer_buffer = torch.zeros(
                 (num_dsa_layers, num_pages, page_size, index_head_dim),
-                dtype=kv_dtype,
+                dtype=indexer_dtype,
                 device=self.device,
             )
 

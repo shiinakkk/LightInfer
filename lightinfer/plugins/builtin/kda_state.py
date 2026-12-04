@@ -10,7 +10,7 @@ from lightinfer.plugins.protocols import register_state_manager
 
 @register_state_manager("kda_state")
 class KDAStateManager:
-    """Built-in StateManager for 34-layer KDA Recurrent + Conv1d + ReplaySSM Ring Buffer."""
+    """Built-in StateManager for 34-layer KDA Recurrent + Q/K/V Conv1d + ReplaySSM Ring Buffer."""
 
     name = "kda_state"
 
@@ -23,7 +23,9 @@ class KDAStateManager:
         short_conv_k: int = 4,
         max_reqs: int = 32,
         replay_ring_capacity: int = 6,
-        state_dtype: torch.dtype = torch.bfloat16,
+        state_dtype: torch.dtype = torch.float32,
+        conv_dtype: torch.dtype = torch.bfloat16,
+        layer_indices: tuple[int, ...] | None = None,
         device: torch.device | str = "cpu",
         allocate_tensors: bool = False,
     ) -> None:
@@ -35,26 +37,33 @@ class KDAStateManager:
         self.max_reqs = max_reqs
         self.replay_ring_capacity = replay_ring_capacity
         self.device = torch.device(device)
+        if layer_indices is None:
+            layer_indices = tuple(range(num_kda_layers))
+        self.layer_indices = tuple(layer_indices)
+        self.layer_to_slot: dict[int, int] = {l: i for i, l in enumerate(self.layer_indices)}
 
         self._free_slots: deque[int] = deque(range(num_slots))
         self.ssm_buffer: torch.Tensor | None = None
+        self.conv_q_buffer: torch.Tensor | None = None
+        self.conv_k_buffer: torch.Tensor | None = None
+        self.conv_v_buffer: torch.Tensor | None = None
         self.conv_buffer: torch.Tensor | None = None
         self.replay_ring: torch.Tensor | None = None
 
-        if allocate_tensors and num_slots > 0:
+        if allocate_tensors and num_slots > 0 and num_kda_layers > 0:
             self.ssm_buffer = torch.zeros(
                 (num_kda_layers, num_slots, num_heads_per_rank, head_dim, head_dim),
                 dtype=state_dtype,
                 device=self.device,
             )
-            self.conv_buffer = torch.zeros(
-                (num_kda_layers, num_slots, num_heads_per_rank * head_dim, short_conv_k),
-                dtype=state_dtype,
-                device=self.device,
-            )
+            conv_shape = (num_kda_layers, num_slots, num_heads_per_rank * head_dim, short_conv_k)
+            self.conv_q_buffer = torch.zeros(conv_shape, dtype=conv_dtype, device=self.device)
+            self.conv_k_buffer = torch.zeros(conv_shape, dtype=conv_dtype, device=self.device)
+            self.conv_v_buffer = torch.zeros(conv_shape, dtype=conv_dtype, device=self.device)
+            self.conv_buffer = self.conv_q_buffer
             self.replay_ring = torch.zeros(
                 (num_kda_layers, max_reqs, replay_ring_capacity, num_heads_per_rank, head_dim),
-                dtype=state_dtype,
+                dtype=conv_dtype,
                 device=self.device,
             )
 
@@ -71,16 +80,35 @@ class KDAStateManager:
             raise RuntimeError(
                 f"KDAStateManager OOM: requested {num_units} slots, {len(self._free_slots)} free"
             )
-        return [self._free_slots.popleft() for _ in range(num_units)]
+        slots = [self._free_slots.popleft() for _ in range(num_units)]
+        if self.ssm_buffer is not None:
+            for s in slots:
+                self.ssm_buffer[:, s].zero_()
+                self.conv_q_buffer[:, s].zero_()
+                self.conv_k_buffer[:, s].zero_()
+                self.conv_v_buffer[:, s].zero_()
+        return slots
 
     def free(self, handles: list[int] | tuple[int, ...]) -> None:
         self._free_slots.extend(handles)
 
-    def checkpoint(self, req_id: str, token_pos: int) -> list[int]:
-        return self.alloc(req_id, 1)
+    def checkpoint(self, req_id: str, token_pos: int, src_slot: int | None = None) -> list[int]:
+        dst = self.alloc(req_id, 1)
+        if src_slot is not None and self.ssm_buffer is not None:
+            d = dst[0]
+            self.ssm_buffer[:, d].copy_(self.ssm_buffer[:, src_slot])
+            self.conv_q_buffer[:, d].copy_(self.conv_q_buffer[:, src_slot])
+            self.conv_k_buffer[:, d].copy_(self.conv_k_buffer[:, src_slot])
+            self.conv_v_buffer[:, d].copy_(self.conv_v_buffer[:, src_slot])
+        return dst
 
-    def restore(self, req_id: str, handles: list[int]) -> None:
-        return None
+    def restore(self, req_id: str, handles: list[int], dst_slot: int | None = None) -> None:
+        if dst_slot is not None and handles and self.ssm_buffer is not None:
+            src = handles[0]
+            self.ssm_buffer[:, dst_slot].copy_(self.ssm_buffer[:, src])
+            self.conv_q_buffer[:, dst_slot].copy_(self.conv_q_buffer[:, src])
+            self.conv_k_buffer[:, dst_slot].copy_(self.conv_k_buffer[:, src])
+            self.conv_v_buffer[:, dst_slot].copy_(self.conv_v_buffer[:, src])
 
     def snapshot_for_spec(self, batch: Any) -> None:
         return None

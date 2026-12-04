@@ -8,11 +8,26 @@ from lightops.common.workspace import Workspace
 
 
 @dataclass
+class BatchMeta:
+    """Per-step GPU metadata consumed by compiled forward_{prefill,decode,verify}."""
+
+    positions: torch.Tensor
+    slot_mapping: torch.Tensor
+    block_table: torch.Tensor
+    seq_lens: torch.Tensor
+    kda_cache_indices: torch.Tensor
+    cu_seqlens: torch.Tensor | None = None
+    accept_lens: torch.Tensor | None = None
+    is_prefill: bool = True
+    seq_id: int = 0
+
+
+@dataclass
 class ExecContext:
     """Managed GPU execution context passed to compiled forward_* and plugins.
 
-    Provides named CUDA streams (compute/comm/dma), static Workspace, explicit graph-break
-    annotations for Breakable Prefill Graphs, and optional golden-diff probe recording.
+    Provides named CUDA streams (compute/comm/dma), static Workspace, per-step BatchMeta,
+    RoPE cos/sin cache, TP group handle, and optional golden-diff probe recording.
     """
 
     device: torch.device
@@ -20,13 +35,38 @@ class ExecContext:
     compute_stream: Any = None
     comm_stream: Any = None
     dma_stream: Any = None
+    tp_group: Any = None
+    tp_rank: int = 0
+    tp_size: int = 1
+    batch_meta: BatchMeta | None = None
+    rope_cos: torch.Tensor | None = None
+    rope_sin: torch.Tensor | None = None
     graph_breaks: list[str] = field(default_factory=list)
     probes: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     @classmethod
-    def create(cls, device: torch.device | str, workspace_bytes: int) -> ExecContext:
+    def create(
+        cls,
+        device: torch.device | str,
+        workspace_bytes: int,
+        *,
+        tp_group: Any = None,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        max_rope_len: int = 32768,
+        rope_dim: int = 128,
+        rope_theta: float = 10000.0,
+    ) -> ExecContext:
         dev = torch.device(device)
         ws = Workspace.allocate(workspace_bytes, device=dev)
+        inv_freq = 1.0 / (
+            rope_theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float32, device=dev) / rope_dim)
+        )
+        t = torch.arange(max_rope_len, dtype=torch.float32, device=dev)
+        freqs = torch.outer(t, inv_freq)
+        rope_cos = torch.cos(freqs).contiguous()
+        rope_sin = torch.sin(freqs).contiguous()
+
         if dev.type == "cuda" and torch.cuda.is_available():
             return cls(
                 device=dev,
@@ -34,8 +74,21 @@ class ExecContext:
                 compute_stream=torch.cuda.current_stream(dev),
                 comm_stream=torch.cuda.Stream(device=dev),
                 dma_stream=torch.cuda.Stream(device=dev),
+                tp_group=tp_group,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
             )
-        return cls(device=dev, workspace=ws)
+        return cls(
+            device=dev,
+            workspace=ws,
+            tp_group=tp_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+        )
 
     def graph_break(self, reason: str) -> None:
         self.graph_breaks.append(reason)
