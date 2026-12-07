@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +37,17 @@ class MacroGraph:
     nodes: list[IRNode] = field(default_factory=list)
     outputs: tuple[SymbolicTensor, ...] = ()
     _counter: int = field(default=0, repr=False, compare=False)
+    _scope: str = field(default="", init=False, repr=False, compare=False)
+
+    @contextmanager
+    def scope(self, path: str) -> Iterator[None]:
+        """Group operations by model module in the exported forward (no execution boundary)."""
+        parent = self._scope
+        self._scope = f"{parent}.{path}" if parent else path
+        try:
+            yield
+        finally:
+            self._scope = parent
 
     def _next_tensor(self, hint: str, shape: tuple[int | str, ...], dtype: str) -> SymbolicTensor:
         self._counter += 1
@@ -47,6 +59,8 @@ class MacroGraph:
         return t
 
     def add_node(self, node: IRNode) -> tuple[SymbolicTensor, ...]:
+        if self._scope:
+            node.attrs.setdefault("module_path", self._scope)
         self.nodes.append(node)
         return node.outputs
 
@@ -79,7 +93,79 @@ class MacroGraph:
             )
         )[0]
 
-    def embedding(self, tokens: SymbolicTensor, weight: str, *, name: str = "embed") -> SymbolicTensor:
+    def multi_op(
+        self,
+        semantic_op: str,
+        *inputs: SymbolicTensor,
+        name: str,
+        outputs_spec: tuple[tuple[str, tuple[int | str, ...], str], ...],
+        weights: tuple[str, ...] = (),
+        state_name: str | None = None,
+        **attrs: Any,
+    ) -> tuple[SymbolicTensor, ...]:
+        outs = tuple(self._next_tensor(hint, shape, dtype) for hint, shape, dtype in outputs_spec)
+        return self.add_node(
+            IRNode(
+                name=name,
+                semantic_op=semantic_op,
+                inputs=inputs,
+                outputs=outs,
+                weights=weights,
+                state_name=state_name,
+                attrs=attrs,
+            )
+        )
+
+    def fp8_dynamic_quant(
+        self,
+        x: SymbolicTensor,
+        *,
+        name: str,
+        **attrs: Any,
+    ) -> tuple[SymbolicTensor, SymbolicTensor]:
+        d = x.shape[-1]
+        sc_d: int | str = d // 128 if isinstance(d, int) else d
+        q_shape = (*x.shape[:-1], d)
+        s_shape = (*x.shape[:-1], sc_d)
+        rbase = str(attrs.pop("result_name", name))
+        if rbase.endswith("_fp8"):
+            rbase = rbase[:-4]
+        attrs.setdefault("result_names", (f"{rbase}_fp8", f"{rbase}_scale"))
+        outs = self.multi_op(
+            "fp8_dynamic_quant",
+            x,
+            name=name,
+            outputs_spec=((f"{name}_fp8", q_shape, "fp8_e4m3"), (f"{name}_scale", s_shape, "fp32")),
+            **attrs,
+        )
+        return outs[0], outs[1]
+
+    def layer_norm(
+        self,
+        x: SymbolicTensor,
+        weight: str,
+        bias: str | None = None,
+        *,
+        eps: float = 1e-5,
+        name: str,
+        **attrs: Any,
+    ) -> SymbolicTensor:
+        w = (weight, bias) if bias is not None else (weight,)
+        return self.op("layer_norm", x, name=name, weights=w, eps=eps, **attrs)
+
+    def residual_add(
+        self,
+        x: SymbolicTensor,
+        y: SymbolicTensor,
+        *,
+        name: str,
+        **attrs: Any,
+    ) -> SymbolicTensor:
+        return self.op("residual_add", x, y, name=name, out_shape=x.shape, out_dtype=x.dtype, **attrs)
+
+    def embedding(
+        self, tokens: SymbolicTensor, weight: str, *, name: str = "embed", **attrs: Any
+    ) -> SymbolicTensor:
         return self.op(
             "embedding",
             tokens,
@@ -87,12 +173,13 @@ class MacroGraph:
             out_shape=("T", self.hidden_size),
             out_dtype="bf16",
             weights=(weight,),
+            **attrs,
         )
 
     def rms_norm(
-        self, x: SymbolicTensor, weight: str, *, eps: float = 1e-5, name: str
+        self, x: SymbolicTensor, weight: str, *, eps: float = 1e-5, name: str, **attrs: Any
     ) -> SymbolicTensor:
-        return self.op("rms_norm", x, name=name, weights=(weight,), eps=eps)
+        return self.op("rms_norm", x, name=name, weights=(weight,), eps=eps, **attrs)
 
     def linear(
         self,
@@ -103,6 +190,7 @@ class MacroGraph:
         role: str = "replicated",
         weight_quant: str = "bf16",
         name: str,
+        **attrs: Any,
     ) -> SymbolicTensor:
         w_tuple = (weights,) if isinstance(weights, str) else weights
         return self.op(
@@ -113,6 +201,7 @@ class MacroGraph:
             weights=w_tuple,
             role=role,
             weight_quant=weight_quant,
+            **attrs,
         )
 
     def silu_and_mul(
@@ -122,6 +211,7 @@ class MacroGraph:
         swiglu_limit: float | None = None,
         next_is_fp8: bool = False,
         name: str,
+        **attrs: Any,
     ) -> SymbolicTensor:
         last_dim = x.shape[-1]
         out_dim: int | str = last_dim // 2 if isinstance(last_dim, int) else last_dim
@@ -132,6 +222,7 @@ class MacroGraph:
             out_shape=("T", out_dim),
             swiglu_limit=swiglu_limit,
             next_is_fp8=next_is_fp8,
+            **attrs,
         )
 
     def mhc4_pre(
@@ -142,6 +233,7 @@ class MacroGraph:
         layer: int,
         sinkhorn_iters: int = 20,
         name: str,
+        **attrs: Any,
     ) -> SymbolicTensor:
         return self.op(
             "mhc4_pre",
@@ -150,6 +242,7 @@ class MacroGraph:
             weights=weights,
             layer=layer,
             sinkhorn_iters=sinkhorn_iters,
+            **attrs,
         )
 
     def mhc4_post(
@@ -159,54 +252,9 @@ class MacroGraph:
         *,
         layer: int,
         name: str,
-    ) -> SymbolicTensor:
-        return self.op("mhc4_post", residual, branch, name=name, layer=layer)
-
-    def attention_dsa(
-        self,
-        x: SymbolicTensor,
-        weights: tuple[str, ...],
-        *,
-        state_name: str = "dsa_kv",
-        name: str,
         **attrs: Any,
     ) -> SymbolicTensor:
-        return self.op(
-            "attention_dsa",
-            x,
-            name=name,
-            weights=weights,
-            state_name=state_name,
-            **attrs,
-        )
-
-    def attention_kda(
-        self,
-        x: SymbolicTensor,
-        weights: tuple[str, ...],
-        *,
-        state_name: str = "kda_state",
-        name: str,
-        **attrs: Any,
-    ) -> SymbolicTensor:
-        return self.op(
-            "attention_kda",
-            x,
-            name=name,
-            weights=weights,
-            state_name=state_name,
-            **attrs,
-        )
-
-    def moe_ffn(
-        self,
-        x: SymbolicTensor,
-        weights: tuple[str, ...],
-        *,
-        name: str,
-        **attrs: Any,
-    ) -> SymbolicTensor:
-        return self.op("moe_ffn", x, name=name, weights=weights, **attrs)
+        return self.op("mhc4_post", residual, branch, name=name, layer=layer, **attrs)
 
     def repeat_layers(
         self,

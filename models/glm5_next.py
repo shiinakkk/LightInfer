@@ -9,9 +9,10 @@ Verified against /mnt/develop/models/GLM-5.3-Flash/{config.json, model.safetenso
 
 from __future__ import annotations
 
+from lightcompiler.composites import dense_swiglu_block, dsa_block, kda_block, moe_block
 from lightcompiler.ir import MacroGraph, SymbolicTensor
 from lightinfer.config import EngineConfig
-from lightcompiler.specs.base import ModelSpec, StateSpec, WeightSpec, register_model_spec
+from lightcompiler.frontend import ModelSpec, StateSpec, WeightSpec, register_model_spec
 
 
 def _fp8(key: str, shape: tuple[int, ...], role: str = "replicated", pack_group: str | None = None) -> WeightSpec:
@@ -38,46 +39,115 @@ def _build_glm5_next_graph(cfg: EngineConfig) -> MacroGraph:
     m = cfg.model
     g = MacroGraph(model_type=m.model_type, hidden_size=m.hidden_size, vocab_size=m.vocab_size)
     tokens = g.add_input("input_ids", ("T",), "int64")
-    h = g.embedding(tokens, "model.language_model.embed_tokens.weight")
+    with g.scope("embedding"):
+        h = g.embedding(tokens, "model.language_model.embed_tokens.weight", result_name="token_embeddings")
 
     def _layer(i: int, x: SymbolicTensor) -> SymbolicTensor:
         p = f"model.language_model.layers.{i}"
-        h_pre = g.mhc4_pre(x, (f"{p}.hc_attn_base", f"{p}.hc_attn_fn", f"{p}.hc_attn_scale"), layer=i, sinkhorn_iters=m.hc_sinkhorn_iters, name=f"l{i}_mhc_attn_pre")
-        h_norm = g.rms_norm(h_pre, f"{p}.input_layernorm.weight", eps=m.rms_norm_eps, name=f"l{i}_input_norm")
-
-        if m.is_dsa_layer(i):
-            attn = g.attention_dsa(
-                h_norm,
-                (f"{p}.self_attn.q_a_proj.weight", f"{p}.self_attn.q_b_proj.weight", f"{p}.self_attn.kv_a_proj_with_mqa.weight", f"{p}.self_attn.kv_b_proj.weight", f"{p}.self_attn.o_proj.weight"),
-                name=f"l{i}_dsa_attn", layer=i, index_topk=m.index_topk, kv_lora_rank=m.kv_lora_rank, mla_nope=m.mla_nope,
+        with g.scope(f"layers.{i}.self_attn"):
+            h_pre = g.mhc4_pre(
+                x,
+                (f"{p}.hc_attn_base", f"{p}.hc_attn_fn", f"{p}.hc_attn_scale"),
+                layer=i,
+                sinkhorn_iters=m.hc_sinkhorn_iters,
+                name=f"l{i}_mhc_attn_pre",
+                result_name="mhc_input",
             )
-        else:
-            attn = g.attention_kda(
-                h_norm,
-                (f"{p}.self_attn.q_proj.weight", f"{p}.self_attn.k_proj.weight", f"{p}.self_attn.v_proj.weight", f"{p}.self_attn.o_proj.weight"),
-                name=f"l{i}_kda_attn", layer=i, short_conv_k=m.short_conv_kernel_size,
+            h_norm = g.rms_norm(
+                h_pre,
+                f"{p}.input_layernorm.weight",
+                eps=m.rms_norm_eps,
+                name=f"l{i}_input_norm",
+                result_name="norm",
             )
 
-        h_mid = g.mhc4_post(x, attn, layer=i, name=f"l{i}_mhc_attn_post")
-        f_pre = g.mhc4_pre(h_mid, (f"{p}.hc_ffn_base", f"{p}.hc_ffn_fn", f"{p}.hc_ffn_scale"), layer=i, sinkhorn_iters=m.hc_sinkhorn_iters, name=f"l{i}_mhc_ffn_pre")
-        f_norm = g.rms_norm(f_pre, f"{p}.post_attention_layernorm.weight", eps=m.rms_norm_eps, name=f"l{i}_post_attn_norm")
+            if m.is_dsa_layer(i):
+                attn = dsa_block(
+                    g,
+                    h_norm,
+                    prefix=f"{p}.self_attn",
+                    layer=i,
+                    num_heads=m.num_attention_heads,
+                    q_lora_rank=m.q_lora_rank,
+                    kv_lora_rank=m.kv_lora_rank,
+                    qk_nope_head_dim=m.qk_nope_head_dim,
+                    v_head_dim=m.v_head_dim,
+                    index_n_heads=m.index_n_heads,
+                    index_head_dim=m.index_head_dim,
+                    index_topk=m.index_topk,
+                    mla_nope=m.mla_nope,
+                    weight_quant="fp8_e4m3",
+                    eps=m.rms_norm_eps,
+                    name_prefix=f"l{i}_dsa",
+                )
+            else:
+                attn = kda_block(
+                    g,
+                    h_norm,
+                    prefix=f"{p}.self_attn",
+                    layer=i,
+                    num_heads=m.num_attention_heads,
+                    head_dim=m.kda_head_dim,
+                    short_conv_k=m.short_conv_kernel_size,
+                    weight_quant="bf16",
+                    eps=m.rms_norm_eps,
+                    name_prefix=f"l{i}_kda",
+                )
 
-        if m.is_moe_layer(i):
-            ffn = g.moe_ffn(
-                f_norm,
-                (f"{p}.mlp.gate.weight", f"{p}.mlp.shared_experts.gate_proj.weight", f"{p}.mlp.experts.0.gate_proj.weight"),
-                name=f"l{i}_moe", layer=i, n_experts=m.n_routed_experts, topk=m.num_experts_per_tok, swiglu_limit=m.swiglu_limit, routed_scaling_factor=m.routed_scaling_factor,
+            h_mid = g.mhc4_post(x, attn, layer=i, name=f"l{i}_mhc_attn_post", result_name="residual")
+
+        with g.scope(f"layers.{i}.mlp"):
+            f_pre = g.mhc4_pre(
+                h_mid,
+                (f"{p}.hc_ffn_base", f"{p}.hc_ffn_fn", f"{p}.hc_ffn_scale"),
+                layer=i,
+                sinkhorn_iters=m.hc_sinkhorn_iters,
+                name=f"l{i}_mhc_ffn_pre",
+                result_name="mhc_input",
             )
-        else:
-            gu = g.linear(f_norm, (f"{p}.mlp.gate_proj.weight", f"{p}.mlp.up_proj.weight"), out_dim=2 * m.intermediate_size, role="dense_col", weight_quant="fp8_e4m3", name=f"l{i}_dense_w13")
-            act = g.silu_and_mul(gu, swiglu_limit=m.swiglu_limit, next_is_fp8=True, name=f"l{i}_dense_act")
-            ffn = g.linear(act, f"{p}.mlp.down_proj.weight", out_dim=m.hidden_size, role="dense_row", weight_quant="fp8_e4m3", name=f"l{i}_dense_w2")
+            f_norm = g.rms_norm(
+                f_pre,
+                f"{p}.post_attention_layernorm.weight",
+                eps=m.rms_norm_eps,
+                name=f"l{i}_post_attn_norm",
+                result_name="norm",
+            )
 
-        return g.mhc4_post(h_mid, ffn, layer=i, name=f"l{i}_mhc_ffn_post")
+            if m.is_moe_layer(i):
+                ffn = moe_block(
+                    g,
+                    f_norm,
+                    prefix=f"{p}.mlp",
+                    layer=i,
+                    n_experts=m.n_routed_experts,
+                    topk=m.num_experts_per_tok,
+                    moe_intermediate_size=m.moe_intermediate_size,
+                    n_shared_experts=m.n_shared_experts,
+                    swiglu_limit=m.swiglu_limit,
+                    routed_scaling_factor=m.routed_scaling_factor,
+                    has_e_score_bias=True,
+                    expand_expert_weights=True,
+                    weight_quant="fp8_e4m3",
+                    name_prefix=f"l{i}_moe",
+                )
+            else:
+                ffn = dense_swiglu_block(
+                    g,
+                    f_norm,
+                    prefix=f"{p}.mlp",
+                    layer=i,
+                    intermediate_size=m.intermediate_size,
+                    swiglu_limit=m.swiglu_limit,
+                    weight_quant="fp8_e4m3",
+                    name_prefix=f"l{i}_dense",
+                )
+
+            return g.mhc4_post(h_mid, ffn, layer=i, name=f"l{i}_mhc_ffn_post", result_name="residual")
 
     h = g.repeat_layers(m.num_hidden_layers, h, _layer)
-    h_final = g.rms_norm(h, "model.language_model.norm.weight", eps=m.rms_norm_eps, name="final_norm")
-    logits = g.linear(h_final, "lm_head.weight", out_dim=m.vocab_size, role="replicated", weight_quant="bf16", name="lm_head")
+    with g.scope("output"):
+        h_final = g.rms_norm(h, "model.language_model.norm.weight", eps=m.rms_norm_eps, name="final_norm")
+        logits = g.linear(h_final, "lm_head.weight", out_dim=m.vocab_size, role="replicated", weight_quant="bf16", name="lm_head", result_name="logits")
     g.outputs = (logits,)
     return g
 

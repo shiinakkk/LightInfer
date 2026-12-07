@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib
+import pkgutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
@@ -60,6 +62,26 @@ class ModelSpec:
 
 
 _SPEC_REGISTRY: dict[str, Callable[[EngineConfig], ModelSpec]] = {}
+_MODELS_DISCOVERED: bool = False
+
+
+def discover_builtin_models(*, force: bool = False) -> None:
+    """Auto-discover and import declarative model specs from the top-level `models` package."""
+    global _MODELS_DISCOVERED
+    if _MODELS_DISCOVERED and not force:
+        return
+    _MODELS_DISCOVERED = True
+    try:
+        import models as models_pkg
+    except ImportError:
+        return
+    pkg_path = getattr(models_pkg, "__path__", None)
+    if pkg_path is None:
+        return
+    for mod_info in pkgutil.iter_modules(pkg_path):
+        if mod_info.name.startswith("_"):
+            continue
+        importlib.import_module(f"models.{mod_info.name}")
 
 
 def register_model_spec(
@@ -75,6 +97,8 @@ def register_model_spec(
 def build_model_spec(cfg: EngineConfig) -> ModelSpec:
     model_type = cfg.model.model_type
     if model_type not in _SPEC_REGISTRY:
+        discover_builtin_models()
+    if model_type not in _SPEC_REGISTRY:
         raise KeyError(
             f"ModelSpec '{model_type}' is not registered (available: {sorted(_SPEC_REGISTRY)})"
         )
@@ -82,4 +106,5 @@ def build_model_spec(cfg: EngineConfig) -> ModelSpec:
 
 
 def list_model_specs() -> list[str]:
+    discover_builtin_models()
     return sorted(_SPEC_REGISTRY.keys())

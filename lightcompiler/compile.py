@@ -1,13 +1,12 @@
 from __future__ import annotations
 
+from lightcompiler.analysis import plan_workspace_bytes, verify_model_spec
 from lightcompiler.codegen import CompiledModelArtifact, generate_code
 from lightcompiler.ir import MacroGraph
-from lightcompiler.lowering import lower_graph_for_phase
-from lightcompiler.verifier import verify_model_spec
-from lightcompiler.workspace_plan import plan_workspace_bytes
+from lightcompiler.passes import PRE_PHASE_STAGES, PassManager
+from lightcompiler.passes.core import lower_graph_for_phase
+from lightcompiler.frontend import ModelSpec
 from lightinfer.config import EngineConfig
-from lightinfer.plugins.protocols import get_ir_passes
-from lightcompiler.specs.base import ModelSpec
 
 
 def compile_model_spec(
@@ -16,8 +15,10 @@ def compile_model_spec(
     *,
     checkpoint_weight_keys: set[str] | None = None,
     emit_probes: bool = False,
+    unroll_layers: bool = False,
+    verify_ssa: bool = True,
 ) -> CompiledModelArtifact:
-    """Run the full 4-pass white-box compiler pipeline (including user IRPass plugins)."""
+    """Run the full 4-pass white-box compiler pipeline via PassManager (rules + plugins + SSA check)."""
     report = verify_model_spec(spec, cfg, checkpoint_weight_keys=checkpoint_weight_keys)
     if not report.ok:
         raise ValueError("ModelSpec static verification failed:\n  " + "\n  ".join(report.errors))
@@ -26,18 +27,18 @@ def compile_model_spec(
     base_graph = spec.build_graph(cfg)
     assert isinstance(base_graph, MacroGraph)
 
-    # Run user pre-lower IRPass plugins
-    for p in get_ir_passes("pre_lower"):
-        base_graph = p.run(base_graph, cfg)
+    pm = PassManager(verify_ssa=verify_ssa)
+    base_graph = pm.run_pipeline(PRE_PHASE_STAGES, base_graph, cfg, "all", include_plugins=True)
 
     phase_graphs: dict[str, MacroGraph] = {}
     for phase in ("prefill", "decode", "verify"):
-        g = lower_graph_for_phase(base_graph.clone(), cfg, phase=phase)
-        for p in get_ir_passes("post_lower"):
-            g = p.run(g, cfg)
-        for p in get_ir_passes("post_fuse"):
-            g = p.run(g, cfg)
-        phase_graphs[phase] = g
+        phase_graphs[phase] = lower_graph_for_phase(
+            base_graph.clone(),
+            cfg,
+            phase=phase,
+            pass_manager=pm,
+            include_plugins=True,
+        )
 
     ws_bytes = plan_workspace_bytes(phase_graphs["prefill"], cfg)
     return generate_code(
@@ -45,4 +46,6 @@ def compile_model_spec(
         phase_graphs=phase_graphs,
         workspace_bytes=ws_bytes,
         emit_probes=emit_probes,
+        unroll_layers=unroll_layers,
+        pass_log=pm.log,
     )

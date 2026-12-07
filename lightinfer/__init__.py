@@ -1,3 +1,5 @@
+from typing import Any
+
 from lightinfer.config import (
     EngineConfig,
     ForceFuseSpec,
@@ -8,7 +10,6 @@ from lightinfer.config import (
     SchedulerConfig,
     SpecConfig,
 )
-from lightinfer.engine import LightEngine
 
 __version__ = "0.1.0"
 
@@ -24,3 +25,11 @@ __all__ = [
     "SchedulerConfig",
     "SpecConfig",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LightEngine":
+        from lightinfer.engine import LightEngine
+
+        return LightEngine
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

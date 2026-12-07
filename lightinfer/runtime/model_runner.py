@@ -1,25 +1,75 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
+import types
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import torch
 import lightops
+import torch
 
 from lightcompiler.codegen import CompiledModelArtifact
-from lightcompiler.passes import compile_model_spec
-from lightcompiler.specs.base import ModelSpec, build_model_spec
+from lightcompiler.compile import compile_model_spec
+from lightcompiler.frontend import ModelSpec, build_model_spec
 from lightinfer.config import EngineConfig
 from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
 from lightinfer.plugins.builtin.kda_state import KDAStateManager
+from lightinfer.plugins.builtin.kv_state import StandardKVStateManager
 from lightinfer.plugins.protocols import Speculator, get_speculator
 from lightinfer.runtime.context import BatchMeta, ExecContext
 from lightinfer.runtime.cuda_graph import CudaGraphRunner
 from lightinfer.weights.loader import WeightStore, load_dummy_weights, load_safetensors_weights
 
 
+@dataclass
+class ForwardSlot:
+    """One loaded forward implementation resident alongside shared weights and states."""
+
+    name: str
+    generation: int
+    forward_prefill: Callable[..., Any]
+    forward_decode: Callable[..., Any]
+    forward_verify: Callable[..., Any]
+    source: str
+    artifact: CompiledModelArtifact | None = None
+    source_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class ReloadResult:
+    """Result of an atomic (and TP-synchronized) forward hot-reload."""
+
+    ok: bool
+    slot: str
+    generation: int
+    recaptured_buckets: tuple[int, ...] = ()
+    error: str | None = None
+
+
+def _load_forward_module_from_file(path: Path, unique_name: str) -> tuple[types.ModuleType, str]:
+    source = path.read_text(encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(unique_name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load Python module spec from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    # Execute without polluting sys.modules permanently
+    sys.modules[unique_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(unique_name, None)
+    for fn_name in ("forward_prefill", "forward_decode", "forward_verify"):
+        if not callable(getattr(mod, fn_name, None)):
+            raise AttributeError(f"Hot-reloaded forward file '{path}' must define callable '{fn_name}'")
+    return mod, source
+
+
 class ModelRunner:
-    """Compiles a declarative ModelSpec via lightcompiler and executes generated forward_*."""
+    """Compiles a declarative ModelSpec via lightcompiler, executes generated forward_*,
+    and supports weight-resident hot-reload & multi-slot A/B execution."""
 
     def __init__(
         self,
@@ -31,39 +81,271 @@ class ModelRunner:
         tp_group: Any = None,
         tp_rank: int = 0,
         tp_size: int | None = None,
+        emit_probes: bool = False,
+        unroll_layers: bool = False,
     ) -> None:
         self.cfg = cfg
         self.device = torch.device(device)
         self.tp_rank = tp_rank
         self.tp_size = tp_size if tp_size is not None else cfg.parallel.tp_size
         self.spec = spec or build_model_spec(cfg)
-        self.artifact: CompiledModelArtifact = compile_model_spec(self.spec, cfg)
+        self.artifact: CompiledModelArtifact = compile_model_spec(
+            self.spec,
+            cfg,
+            emit_probes=emit_probes,
+            unroll_layers=unroll_layers,
+        )
         if cfg.dump_generated_dir:
             self.artifact.dump(cfg.dump_generated_dir)
 
-        self._compiled_mod = self.artifact.compile_module()
-        self.forward_prefill = getattr(self._compiled_mod, "forward_prefill")
-        self.forward_decode = getattr(self._compiled_mod, "forward_decode")
-        self.forward_verify = getattr(self._compiled_mod, "forward_verify")
+        self._hot_gen = 1
+        self._compiled_mod = self.artifact.compile_module(
+            module_name=f"lightinfer._hot.{self.spec.model_type}_default_v{self._hot_gen}"
+        )
+        default_slot = ForwardSlot(
+            name="default",
+            generation=self._hot_gen,
+            forward_prefill=getattr(self._compiled_mod, "forward_prefill"),
+            forward_decode=getattr(self._compiled_mod, "forward_decode"),
+            forward_verify=getattr(self._compiled_mod, "forward_verify"),
+            source=self.artifact.forward_source,
+            artifact=self.artifact,
+        )
+        self.slots: dict[str, ForwardSlot] = {"default": default_slot}
+        self.active_slot: str = "default"
+        self.forward_prefill = default_slot.forward_prefill
+        self.forward_decode = default_slot.forward_decode
+        self.forward_verify = default_slot.forward_verify
 
         self.cuda_graph = CudaGraphRunner(cfg.cuda_graph)
         self.speculator: Speculator | None = (
             get_speculator(cfg.spec.algorithm)(cfg.spec) if cfg.spec.enabled else None
         )
+        rope_dim = self._infer_rope_dim()
         self.ctx = ExecContext.create(
             self.device,
             workspace_bytes=workspace_bytes,
             tp_group=tp_group,
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
-            rope_dim=self.cfg.model.index_head_dim,
+            rope_dim=rope_dim,
         )
         self.weights: WeightStore | None = None
         self.states: dict[str, Any] = {}
         self._req_kda_slot: dict[str, int] = {}
-        self._req_dsa_pages: dict[str, list[int]] = {}
+        self._req_paged_pages: dict[str, list[int]] = {}
         self._req_seq_len: dict[str, int] = {}
         self._decode_graph_buffers: dict[int, dict[str, Any]] = {}
+        self._capture_max_pages: int = 64
+
+    def _infer_rope_dim(self) -> int:
+        # Derive RoPE dim from declared states or graph attrs when non-GLM models are used
+        state_kinds = {s.manager_kind for s in self.spec.states}
+        if "kv_cache" in state_kinds and "dsa_kv" not in state_kinds:
+            g = self.artifact.phase_graphs.get("decode")
+            if g is not None:
+                for n in g.nodes:
+                    if n.target_lightop == "gqa_attention" and "head_dim" in n.attrs:
+                        return int(n.attrs["head_dim"])
+            return max(2, self.spec.hidden_size // max(1, self.cfg.model.num_attention_heads))
+        return self.cfg.model.index_head_dim
+
+    # ------------------------------------------------------------------
+    # Hot-Reload & Multi-Slot Management (Weight-Resident)
+    # ------------------------------------------------------------------
+
+    def _tp_all_ok(self, local_ok: bool) -> bool:
+        if self.ctx.tp_group is None or self.tp_size <= 1:
+            return local_ok
+        import torch.distributed as dist
+
+        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=self.device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.ctx.tp_group)
+        return bool(int(flag.item()) == 1)
+
+    def _activate_slot_internal(self, slot: ForwardSlot, *, recapture_graphs: bool) -> tuple[int, ...]:
+        prev_buckets = self.cuda_graph.captured_batch_sizes()
+        if prev_buckets:
+            self.cuda_graph.clear()
+            self._decode_graph_buffers.clear()
+
+        self.active_slot = slot.name
+        self.forward_prefill = slot.forward_prefill
+        self.forward_decode = slot.forward_decode
+        self.forward_verify = slot.forward_verify
+        if slot.artifact is not None:
+            self.artifact = slot.artifact
+
+        if recapture_graphs and prev_buckets and self.weights is not None and self.states:
+            recaptured = self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+            return tuple(recaptured)
+        return ()
+
+    def use_slot(self, slot_name: str, *, recapture_graphs: bool = True) -> ForwardSlot:
+        """Switch active forward to an already-loaded slot (zero weight reload)."""
+        if slot_name not in self.slots:
+            raise KeyError(f"Unknown forward slot '{slot_name}' (available: {sorted(self.slots)})")
+        slot = self.slots[slot_name]
+        self._activate_slot_internal(slot, recapture_graphs=recapture_graphs)
+        return slot
+
+    def reload_forward_from_file(
+        self,
+        path: str | Path,
+        *,
+        slot: str = "default",
+        activate: bool = True,
+        recapture_graphs: bool = True,
+    ) -> ReloadResult:
+        """Atomically hot-reload a hand-edited forward .py file without reloading weights.
+
+        Under TP > 1, uses a two-phase collective check so if any rank fails to load/validate
+        the file, all ranks safely roll back to the previous forward.
+        """
+        file_path = Path(path)
+        next_gen = self._hot_gen + 1
+        unique_name = f"lightinfer._hot.{self.spec.model_type}_{slot}_v{next_gen}"
+        err_msg: str | None = None
+        new_slot: ForwardSlot | None = None
+
+        try:
+            mod, source = _load_forward_module_from_file(file_path, unique_name)
+            new_slot = ForwardSlot(
+                name=slot,
+                generation=next_gen,
+                forward_prefill=getattr(mod, "forward_prefill"),
+                forward_decode=getattr(mod, "forward_decode"),
+                forward_verify=getattr(mod, "forward_verify"),
+                source=source,
+                artifact=None,
+                source_path=file_path,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+
+        all_ok = self._tp_all_ok(new_slot is not None)
+        if not all_ok or new_slot is None:
+            return ReloadResult(
+                ok=False,
+                slot=slot,
+                generation=self._hot_gen,
+                error=err_msg or "Peer TP rank failed to load forward file; rolled back",
+            )
+
+        self._hot_gen = next_gen
+        self.slots[slot] = new_slot
+        recaptured: tuple[int, ...] = ()
+        if activate:
+            recaptured = self._activate_slot_internal(new_slot, recapture_graphs=recapture_graphs)
+        return ReloadResult(ok=True, slot=slot, generation=next_gen, recaptured_buckets=recaptured)
+
+    def reload_forward_from_compiler(
+        self,
+        cfg: EngineConfig | None = None,
+        *,
+        spec: ModelSpec | None = None,
+        slot: str = "default",
+        activate: bool = True,
+        emit_probes: bool = False,
+        unroll_layers: bool = False,
+        recapture_graphs: bool = True,
+    ) -> ReloadResult:
+        """Recompile via lightcompiler (e.g. with toggled FusionConfig) and hot-swap in-process."""
+        use_cfg = cfg or self.cfg
+        use_spec = spec or self.spec
+        next_gen = self._hot_gen + 1
+        unique_name = f"lightinfer._hot.{use_spec.model_type}_{slot}_v{next_gen}"
+        err_msg: str | None = None
+        new_slot: ForwardSlot | None = None
+
+        try:
+            artifact = compile_model_spec(
+                use_spec,
+                use_cfg,
+                emit_probes=emit_probes,
+                unroll_layers=unroll_layers,
+            )
+            mod = artifact.compile_module(module_name=unique_name)
+            new_slot = ForwardSlot(
+                name=slot,
+                generation=next_gen,
+                forward_prefill=getattr(mod, "forward_prefill"),
+                forward_decode=getattr(mod, "forward_decode"),
+                forward_verify=getattr(mod, "forward_verify"),
+                source=artifact.forward_source,
+                artifact=artifact,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+
+        all_ok = self._tp_all_ok(new_slot is not None)
+        if not all_ok or new_slot is None:
+            return ReloadResult(
+                ok=False,
+                slot=slot,
+                generation=self._hot_gen,
+                error=err_msg or "Peer TP rank failed compilation; rolled back",
+            )
+
+        self._hot_gen = next_gen
+        self.slots[slot] = new_slot
+        recaptured: tuple[int, ...] = ()
+        if activate:
+            recaptured = self._activate_slot_internal(new_slot, recapture_graphs=recapture_graphs)
+        return ReloadResult(ok=True, slot=slot, generation=next_gen, recaptured_buckets=recaptured)
+
+    def snapshot_states(self) -> dict[str, Any]:
+        """Deep-clone runtime state buffers & allocation maps for deterministic A/B & node diff."""
+        snap: dict[str, Any] = {
+            "_req_kda_slot": dict(self._req_kda_slot),
+            "_req_paged_pages": {k: list(v) for k, v in self._req_paged_pages.items()},
+            "_req_seq_len": dict(self._req_seq_len),
+            "managers": {},
+        }
+        for name, mgr in self.states.items():
+            m_snap: dict[str, Any] = {}
+            for attr in (
+                "ssm_buffer",
+                "conv_q_buffer",
+                "conv_k_buffer",
+                "conv_v_buffer",
+                "replay_ring",
+                "kv_buffer",
+                "indexer_buffer",
+                "k_buffer",
+                "v_buffer",
+            ):
+                val = getattr(mgr, attr, None)
+                if isinstance(val, torch.Tensor):
+                    m_snap[attr] = val.detach().clone()
+            for list_attr in ("_free_slots", "_free_pages"):
+                val = getattr(mgr, list_attr, None)
+                if isinstance(val, list):
+                    m_snap[list_attr] = ("list", list(val))
+                elif type(val).__name__ == "deque":
+                    m_snap[list_attr] = ("deque", list(val))
+            snap["managers"][name] = m_snap
+        return snap
+
+    def restore_states(self, snapshot: dict[str, Any]) -> None:
+        """Restore runtime state buffers & allocation maps from `snapshot_states()`."""
+        from collections import deque
+
+        self._req_kda_slot = dict(snapshot["_req_kda_slot"])
+        self._req_paged_pages = {k: list(v) for k, v in snapshot["_req_paged_pages"].items()}
+        self._req_seq_len = dict(snapshot["_req_seq_len"])
+        for name, m_snap in snapshot["managers"].items():
+            mgr = self.states[name]
+            for attr, val in m_snap.items():
+                if isinstance(val, torch.Tensor):
+                    getattr(mgr, attr).copy_(val)
+                elif isinstance(val, tuple) and len(val) == 2:
+                    kind, items = val
+                    setattr(mgr, attr, deque(items) if kind == "deque" else list(items))
+
+    # ------------------------------------------------------------------
+    # Weights & Generic State Initialization (Model-Agnostic via StateSpec)
+    # ------------------------------------------------------------------
 
     def load_weights(
         self,
@@ -98,71 +380,117 @@ class ModelRunner:
         *,
         num_kda_slots: int = 32,
         num_dsa_pages: int = 256,
+        num_kv_pages: int | None = None,
         kv_dtype: torch.dtype = torch.bfloat16,
     ) -> dict[str, Any]:
+        """Instantiate exactly the StateManagers declared in `self.spec.states`."""
         m = self.cfg.model
-        kda_layers = tuple(i for i in range(m.num_hidden_layers) if not m.is_dsa_layer(i))
-        dsa_layers = tuple(i for i in range(m.num_hidden_layers) if m.is_dsa_layer(i))
-        heads_per_rank = m.num_attention_heads // max(1, self.tp_size)
+        pages_count = num_kv_pages if num_kv_pages is not None else num_dsa_pages
+        self.states = {}
 
-        self.states = {
-            "kda_state": KDAStateManager(
-                num_kda_layers=len(kda_layers),
-                num_slots=num_kda_slots,
-                num_heads_per_rank=heads_per_rank,
-                head_dim=m.kda_head_dim,
-                short_conv_k=m.short_conv_kernel_size,
-                layer_indices=kda_layers,
-                device=self.device,
-                allocate_tensors=True,
-            ),
-            "dsa_kv": DSAKVStateManager(
-                num_dsa_layers=len(dsa_layers),
-                num_pages=num_dsa_pages,
-                page_size=self.cfg.memory.page_size,
-                kv_lora_rank=m.kv_lora_rank,
-                qk_rope_head_dim=m.qk_rope_head_dim,
-                index_head_dim=m.index_head_dim,
-                kv_dtype=kv_dtype,
-                indexer_dtype=torch.bfloat16,
-                layer_indices=dsa_layers,
-                device=self.device,
-                allocate_tensors=True,
-            ),
-        }
+        for st in self.spec.states:
+            if st.manager_kind == "kda_state":
+                heads_per_rank = m.num_attention_heads // max(1, self.tp_size)
+                self.states[st.name] = KDAStateManager(
+                    num_kda_layers=len(st.layer_indices),
+                    num_slots=num_kda_slots,
+                    num_heads_per_rank=heads_per_rank,
+                    head_dim=m.kda_head_dim,
+                    short_conv_k=m.short_conv_kernel_size,
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=True,
+                )
+            elif st.manager_kind == "dsa_kv":
+                self.states[st.name] = DSAKVStateManager(
+                    num_dsa_layers=len(st.layer_indices),
+                    num_pages=pages_count,
+                    page_size=self.cfg.memory.page_size,
+                    kv_lora_rank=m.kv_lora_rank,
+                    qk_rope_head_dim=m.qk_rope_head_dim,
+                    index_head_dim=m.index_head_dim,
+                    kv_dtype=kv_dtype,
+                    indexer_dtype=torch.bfloat16,
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=True,
+                )
+            elif st.manager_kind == "kv_cache":
+                # Infer kv_heads and head_dim from compiled graph attrs
+                num_kv_heads = m.num_attention_heads
+                head_dim = self._infer_rope_dim()
+                g = self.artifact.phase_graphs.get("decode")
+                if g is not None:
+                    for n in g.nodes:
+                        if n.target_lightop == "gqa_attention":
+                            num_kv_heads = int(n.attrs.get("num_kv_heads", num_kv_heads))
+                            head_dim = int(n.attrs.get("head_dim", head_dim))
+                            break
+                kv_heads_per_rank = max(1, num_kv_heads // max(1, self.tp_size))
+                self.states[st.name] = StandardKVStateManager(
+                    num_layers=len(st.layer_indices),
+                    num_pages=pages_count,
+                    page_size=self.cfg.memory.page_size,
+                    num_kv_heads_per_rank=kv_heads_per_rank,
+                    head_dim=head_dim,
+                    kv_dtype=kv_dtype,
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=True,
+                )
         return self.states
+
+    def _paged_state_name(self) -> str | None:
+        if "dsa_kv" in self.states:
+            return "dsa_kv"
+        if "kv_cache" in self.states:
+            return "kv_cache"
+        return None
 
     def _ensure_req_allocated(self, req_id: str, total_tokens: int) -> tuple[int, list[int]]:
         page_size = self.cfg.memory.page_size
-        if req_id not in self._req_kda_slot:
-            self._req_kda_slot[req_id] = self.states["kda_state"].alloc(req_id, 1)[0]
-            self._req_dsa_pages[req_id] = []
+        kda_slot = 0
+        if "kda_state" in self.states:
+            if req_id not in self._req_kda_slot:
+                self._req_kda_slot[req_id] = self.states["kda_state"].alloc(req_id, 1)[0]
+            kda_slot = self._req_kda_slot[req_id]
+
+        paged_name = self._paged_state_name()
+        pages = self._req_paged_pages.setdefault(req_id, [])
+        if req_id not in self._req_seq_len:
             self._req_seq_len[req_id] = 0
-        pages = self._req_dsa_pages[req_id]
-        need_pages = (total_tokens + page_size - 1) // page_size
-        if need_pages > len(pages):
-            pages.extend(self.states["dsa_kv"].alloc(req_id, need_pages - len(pages)))
-        return self._req_kda_slot[req_id], pages
+        if paged_name is not None:
+            need_pages = (total_tokens + page_size - 1) // page_size
+            if need_pages > len(pages):
+                pages.extend(self.states[paged_name].alloc(req_id, need_pages - len(pages)))
+        return kda_slot, pages
 
     def release_req(self, req_id: str) -> None:
-        if req_id in self._req_kda_slot:
+        if req_id in self._req_kda_slot and "kda_state" in self.states:
             self.states["kda_state"].free([self._req_kda_slot.pop(req_id)])
-        if req_id in self._req_dsa_pages:
-            self.states["dsa_kv"].free(self._req_dsa_pages.pop(req_id))
+        paged_name = self._paged_state_name()
+        if req_id in self._req_paged_pages:
+            pages = self._req_paged_pages.pop(req_id)
+            if paged_name is not None and pages:
+                self.states[paged_name].free(pages)
         self._req_seq_len.pop(req_id, None)
 
     @torch.inference_mode()
     def prefill(self, input_ids: torch.Tensor, req_id: str = "req0") -> torch.Tensor:
-        assert self.weights is not None and self.states, "Call load_weights() and init_states() first"
+        assert self.weights is not None, "Call load_weights() first"
         ids = input_ids.to(self.device, dtype=torch.long).reshape(-1)
         t_len = ids.shape[0]
         page_size = self.cfg.memory.page_size
 
         kda_slot, pages = self._ensure_req_allocated(req_id, t_len)
         positions = torch.arange(t_len, dtype=torch.int32, device=self.device)
-        slots = [pages[p // page_size] * page_size + (p % page_size) for p in range(t_len)]
+        if pages:
+            slots = [pages[p // page_size] * page_size + (p % page_size) for p in range(t_len)]
+            block_table = torch.tensor([pages], dtype=torch.int32, device=self.device)
+        else:
+            slots = [0] * t_len
+            block_table = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
         slot_mapping = torch.tensor(slots, dtype=torch.int32, device=self.device)
-        block_table = torch.tensor([pages], dtype=torch.int32, device=self.device)
         seq_lens = torch.tensor([t_len], dtype=torch.int32, device=self.device)
         kda_idx = torch.tensor([kda_slot], dtype=torch.int32, device=self.device)
         cu_seqlens = torch.tensor([0, t_len], dtype=torch.int32, device=self.device)
@@ -189,21 +517,23 @@ class ModelRunner:
         max_pages: int = 64,
     ) -> list[int]:
         """Capture static CUDA Graphs for decode batch sizes (CUDA-only, zero host sync)."""
-        assert self.weights is not None and self.states, "Call load_weights() and init_states() first"
+        assert self.weights is not None, "Call load_weights() first"
         if self.device.type != "cuda" or not self.cfg.cuda_graph.enable_decode_graph:
             return []
 
+        self._capture_max_pages = max_pages
         captured: list[int] = []
-        kda_dummy_slot = self.states["kda_state"].num_slots - 1
-        dsa_dummy_page = self.states["dsa_kv"].num_pages - 1
+        kda_dummy_slot = (self.states["kda_state"].num_slots - 1) if "kda_state" in self.states else 0
+        paged_name = self._paged_state_name()
+        paged_dummy = (self.states[paged_name].num_pages - 1) if paged_name else 0
         page_size = self.cfg.memory.page_size
-        vocab_size = self.cfg.model.vocab_size
+        vocab_size = self.spec.vocab_size
 
         for bs in batch_sizes:
             static_ids = torch.zeros((bs,), dtype=torch.long, device=self.device)
             static_pos = torch.zeros((bs,), dtype=torch.int32, device=self.device)
-            static_slot = torch.full((bs,), dsa_dummy_page * page_size, dtype=torch.int32, device=self.device)
-            static_bt = torch.full((bs, max_pages), dsa_dummy_page, dtype=torch.int32, device=self.device)
+            static_slot = torch.full((bs,), paged_dummy * page_size, dtype=torch.int32, device=self.device)
+            static_bt = torch.full((bs, max_pages), paged_dummy, dtype=torch.int32, device=self.device)
             static_seq = torch.ones((bs,), dtype=torch.int32, device=self.device)
             static_kda = torch.full((bs,), kda_dummy_slot, dtype=torch.int32, device=self.device)
             static_logits = torch.empty((bs, vocab_size), dtype=torch.bfloat16, device=self.device)
@@ -243,34 +573,40 @@ class ModelRunner:
 
     @torch.inference_mode()
     def decode_step(self, token_id: torch.Tensor, req_id: str = "req0") -> torch.Tensor:
-        assert self.weights is not None and self.states, "Call load_weights() and init_states() first"
+        assert self.weights is not None, "Call load_weights() first"
         ids = token_id.to(self.device, dtype=torch.long).reshape(1)
         pos = self._req_seq_len[req_id]
         new_len = pos + 1
         page_size = self.cfg.memory.page_size
 
         kda_slot, pages = self._ensure_req_allocated(req_id, new_len)
-        phys_slot = pages[pos // page_size] * page_size + (pos % page_size)
+        phys_slot = pages[pos // page_size] * page_size + (pos % page_size) if pages else 0
 
         if self.cuda_graph.has_decode_graph(1) and len(pages) <= self._decode_graph_buffers[1]["max_pages"]:
             buf = self._decode_graph_buffers[1]
             buf["token_ids"].copy_(ids)
             buf["positions"].fill_(pos)
             buf["slot_mapping"].fill_(phys_slot)
-            buf["block_table"][0, : len(pages)].copy_(
-                torch.tensor(pages, dtype=torch.int32, device=self.device)
-            )
+            if pages:
+                buf["block_table"][0, : len(pages)].copy_(
+                    torch.tensor(pages, dtype=torch.int32, device=self.device)
+                )
             buf["seq_lens"].fill_(new_len)
             buf["kda_cache_indices"].fill_(kda_slot)
             self.cuda_graph.replay_decode(1)
             self._req_seq_len[req_id] = new_len
             return buf["logits"]
 
+        bt = (
+            torch.tensor([pages], dtype=torch.int32, device=self.device)
+            if pages
+            else torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+        )
         self.ctx.workspace.reset()
         self.ctx.batch_meta = BatchMeta(
             positions=torch.tensor([pos], dtype=torch.int32, device=self.device),
             slot_mapping=torch.tensor([phys_slot], dtype=torch.int32, device=self.device),
-            block_table=torch.tensor([pages], dtype=torch.int32, device=self.device),
+            block_table=bt,
             seq_lens=torch.tensor([new_len], dtype=torch.int32, device=self.device),
             kda_cache_indices=torch.tensor([kda_slot], dtype=torch.int32, device=self.device),
             is_prefill=False,

@@ -15,9 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from lightcompiler.ir import MacroGraph
-from lightcompiler.parallelism import resolve_weight_shard
+from lightcompiler.passes.core.parallelism import resolve_weight_shard
 from lightinfer.config import EngineConfig
-from lightcompiler.specs.base import ModelSpec
+from lightcompiler.frontend import ModelSpec
 
 
 @dataclass

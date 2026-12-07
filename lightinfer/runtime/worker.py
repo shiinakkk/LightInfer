@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from lightcompiler.specs.base import ModelSpec
+from lightcompiler.frontend import ModelSpec
 from lightinfer.config import EngineConfig
 from lightinfer.distributed.parallel_state import init_parallel_state
 from lightinfer.runtime.model_runner import ModelRunner

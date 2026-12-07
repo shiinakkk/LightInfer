@@ -12,9 +12,10 @@ from typing import Any
 
 import yaml
 
+from lightcompiler.composites import dense_swiglu_block, dsa_block, gqa_block, kda_block, moe_block
 from lightcompiler.ir import MacroGraph, SymbolicTensor
 from lightinfer.config import EngineConfig
-from lightcompiler.specs.base import ModelSpec, StateSpec, WeightSpec
+from lightcompiler.frontend.spec import ModelSpec, StateSpec, WeightSpec
 
 
 def _fp8(key: str, shape: tuple[int, ...], role: str = "replicated", pack_group: str | None = None) -> WeightSpec:
@@ -76,21 +77,30 @@ def load_model_spec_from_yaml(
         default_attn = str(attn_cfg.get("default", "dsa"))
         dsa_layers = set(int(x) for x in attn_cfg.get("dsa_layers", []))
         kda_layers = set(int(x) for x in attn_cfg.get("kda_layers", []))
+        gqa_layers = set(int(x) for x in attn_cfg.get("gqa_layers", []))
         dsa_cfg = attn_cfg.get("dsa", {})
         kda_cfg = attn_cfg.get("kda", {})
+        gqa_cfg = attn_cfg.get("gqa", {})
     else:
         default_attn = str(raw.get("attention_kind", "dsa"))
         dsa_layers = set(range(num_layers)) if default_attn == "dsa" else set()
         kda_layers = set(range(num_layers)) if default_attn == "kda" else set()
+        gqa_layers = set(range(num_layers)) if default_attn == "gqa" else set()
         dsa_cfg = {}
         kda_cfg = {}
+        gqa_cfg = {}
+
+    def _attn_kind(i: int) -> str:
+        if i in dsa_layers:
+            return "dsa"
+        if i in kda_layers:
+            return "kda"
+        if i in gqa_layers:
+            return "gqa"
+        return default_attn
 
     def _is_dsa(i: int) -> bool:
-        if i in dsa_layers:
-            return True
-        if i in kda_layers:
-            return False
-        return default_attn == "dsa"
+        return _attn_kind(i) == "dsa"
 
     # FFN config: supports both flat `ffn_kind`/`intermediate_size` and nested hybrid `ffn: {...}`
     ffn_cfg = raw.get("ffn")
@@ -145,6 +155,11 @@ def load_model_spec_from_yaml(
     kda_conv_k = int(kda_cfg.get("short_conv_k", 4))
     kda_quant = str(kda_cfg.get("weight_quant", "bf16"))
 
+    gqa_q_heads = int(gqa_cfg.get("num_heads", raw.get("num_attention_heads", 8)))
+    gqa_kv_heads = int(gqa_cfg.get("num_kv_heads", raw.get("num_key_value_heads", gqa_q_heads)))
+    gqa_head_dim = int(gqa_cfg.get("head_dim", hidden_size // gqa_q_heads))
+    gqa_quant = str(gqa_cfg.get("weight_quant", weight_quant))
+
     weights: list[WeightSpec] = [
         _bf16(embed_key, (vocab_size, hidden_size)),
         _bf16(final_norm_key, (hidden_size,)),
@@ -153,6 +168,7 @@ def load_model_spec_from_yaml(
 
     dsa_layer_list: list[int] = []
     kda_layer_list: list[int] = []
+    gqa_layer_list: list[int] = []
 
     for i in range(num_layers):
         p = layer_prefix.format(i=i)
@@ -164,7 +180,19 @@ def load_model_spec_from_yaml(
         weights.append(_bf16(f"{p}.input_layernorm.weight", (hidden_size,)))
         weights.append(_bf16(f"{p}.post_attention_layernorm.weight", (hidden_size,)))
 
-        if _is_dsa(i):
+        if _attn_kind(i) == "gqa":
+            gqa_layer_list.append(i)
+            q_dim = gqa_q_heads * gqa_head_dim
+            kv_dim = gqa_kv_heads * gqa_head_dim
+            weights.extend(
+                [
+                    _proj(f"{p}.self_attn.q_proj.weight", (q_dim, hidden_size), gqa_quant, role="attn_col"),
+                    _proj(f"{p}.self_attn.k_proj.weight", (kv_dim, hidden_size), gqa_quant, role="attn_col"),
+                    _proj(f"{p}.self_attn.v_proj.weight", (kv_dim, hidden_size), gqa_quant, role="attn_col"),
+                    _proj(f"{p}.self_attn.o_proj.weight", (hidden_size, q_dim), gqa_quant, role="attn_row"),
+                ]
+            )
+        elif _is_dsa(i):
             dsa_layer_list.append(i)
             if detailed_dsa:
                 weights.extend(
@@ -265,72 +293,160 @@ def load_model_spec_from_yaml(
                 supports_spec_rollback=True,
             )
         )
-
-    has_fp8 = weight_quant == "fp8_e4m3"
+    if gqa_layer_list:
+        states.append(
+            StateSpec(
+                name="kv_cache",
+                manager_kind="kv_cache",
+                layer_indices=tuple(gqa_layer_list),
+                supports_prefix_cache=True,
+                supports_spec_rollback=True,
+            )
+        )
 
     def _build_graph(_cfg: EngineConfig) -> MacroGraph:
         g = MacroGraph(model_type=model_type, hidden_size=hidden_size, vocab_size=vocab_size)
         tokens = g.add_input("input_ids", ("T",), "int64")
-        h = g.embedding(tokens, embed_key)
+        with g.scope("embedding"):
+            h = g.embedding(tokens, embed_key, result_name="token_embeddings")
 
         def _layer(i: int, x: SymbolicTensor) -> SymbolicTensor:
             p = layer_prefix.format(i=i)
-            attn_in = (
-                g.mhc4_pre(x, (f"{p}.hc_attn_base", f"{p}.hc_attn_fn", f"{p}.hc_attn_scale"), layer=i, sinkhorn_iters=sinkhorn_iters, name=f"l{i}_mhc_attn_pre")
-                if residual_kind == "mhc4"
-                else x
-            )
-            h_norm = g.rms_norm(attn_in, f"{p}.input_layernorm.weight", eps=eps, name=f"l{i}_input_norm")
-
-            if _is_dsa(i):
-                dsa_w = (
-                    (f"{p}.self_attn.q_a_proj.weight", f"{p}.self_attn.q_b_proj.weight", f"{p}.self_attn.kv_a_proj_with_mqa.weight", f"{p}.self_attn.kv_b_proj.weight", f"{p}.self_attn.o_proj.weight")
-                    if detailed_dsa
-                    else (f"{p}.self_attn.o_proj.weight",)
+            with g.scope(f"layers.{i}.self_attn"):
+                attn_in = (
+                    g.mhc4_pre(
+                        x,
+                        (f"{p}.hc_attn_base", f"{p}.hc_attn_fn", f"{p}.hc_attn_scale"),
+                        layer=i,
+                        sinkhorn_iters=sinkhorn_iters,
+                        name=f"l{i}_mhc_attn_pre",
+                        result_name="mhc_input",
+                    )
+                    if residual_kind == "mhc4"
+                    else x
                 )
-                attn = g.attention_dsa(h_norm, dsa_w, name=f"l{i}_dsa_attn", layer=i, index_topk=index_topk, kv_lora_rank=kv_lora, mla_nope=mla_nope)
-            else:
-                kda_w = (
-                    (f"{p}.self_attn.q_proj.weight", f"{p}.self_attn.k_proj.weight", f"{p}.self_attn.v_proj.weight", f"{p}.self_attn.o_proj.weight")
-                    if detailed_kda
-                    else (f"{p}.self_attn.o_proj.weight",)
+                h_norm = g.rms_norm(
+                    attn_in,
+                    f"{p}.input_layernorm.weight",
+                    eps=eps,
+                    name=f"l{i}_input_norm",
+                    result_name="norm",
                 )
-                attn = g.attention_kda(h_norm, kda_w, name=f"l{i}_kda_attn", layer=i, short_conv_k=kda_conv_k)
 
-            h_mid = g.mhc4_post(x, attn, layer=i, name=f"l{i}_mhc_attn_post") if residual_kind == "mhc4" else attn
-            ffn_in = (
-                g.mhc4_pre(h_mid, (f"{p}.hc_ffn_base", f"{p}.hc_ffn_fn", f"{p}.hc_ffn_scale"), layer=i, sinkhorn_iters=sinkhorn_iters, name=f"l{i}_mhc_ffn_pre")
-                if residual_kind == "mhc4"
-                else h_mid
-            )
-            f_norm = g.rms_norm(ffn_in, f"{p}.post_attention_layernorm.weight", eps=eps, name=f"l{i}_post_attn_norm")
+                kind = _attn_kind(i)
+                if kind == "gqa":
+                    attn = gqa_block(
+                        g,
+                        h_norm,
+                        prefix=f"{p}.self_attn",
+                        layer=i,
+                        num_q_heads=gqa_q_heads,
+                        num_kv_heads=gqa_kv_heads,
+                        head_dim=gqa_head_dim,
+                        weight_quant=gqa_quant,
+                        name_prefix=f"l{i}_gqa",
+                    )
+                elif kind == "dsa":
+                    attn = dsa_block(
+                        g,
+                        h_norm,
+                        prefix=f"{p}.self_attn",
+                        layer=i,
+                        num_heads=dsa_heads,
+                        q_lora_rank=q_lora,
+                        kv_lora_rank=kv_lora,
+                        qk_nope_head_dim=qk_nope,
+                        v_head_dim=v_dim,
+                        index_n_heads=index_heads,
+                        index_head_dim=index_dim,
+                        index_topk=index_topk,
+                        mla_nope=mla_nope,
+                        weight_quant=dsa_quant,
+                        eps=eps,
+                        name_prefix=f"l{i}_dsa",
+                        detailed=detailed_dsa,
+                    )
+                else:
+                    attn = kda_block(
+                        g,
+                        h_norm,
+                        prefix=f"{p}.self_attn",
+                        layer=i,
+                        num_heads=kda_heads,
+                        head_dim=kda_head_dim,
+                        short_conv_k=kda_conv_k,
+                        weight_quant=kda_quant,
+                        eps=eps,
+                        name_prefix=f"l{i}_kda",
+                        detailed=detailed_kda,
+                    )
 
-            if _is_moe(i):
-                moe_w = [f"{p}.mlp.gate.weight"]
-                if n_shared_experts > 0:
-                    moe_w.append(f"{p}.mlp.shared_experts.gate_proj.weight")
-                if expand_expert_weights:
-                    moe_w.append(f"{p}.mlp.experts.0.gate_proj.weight")
-                ffn = g.moe_ffn(
-                    f_norm,
-                    tuple(moe_w),
-                    name=f"l{i}_moe",
-                    layer=i,
-                    n_experts=n_routed_experts,
-                    topk=moe_topk,
-                    swiglu_limit=moe_swiglu_limit,
-                    routed_scaling_factor=routed_scaling,
+                h_mid = (
+                    g.mhc4_post(x, attn, layer=i, name=f"l{i}_mhc_attn_post", result_name="residual")
+                    if residual_kind == "mhc4"
+                    else g.residual_add(x, attn, name=f"l{i}_attn_residual", layer=i, result_name="residual")
                 )
-            else:
-                gu = g.linear(f_norm, (f"{p}.mlp.gate_proj.weight", f"{p}.mlp.up_proj.weight"), out_dim=2 * dense_inter, role="dense_col", weight_quant=weight_quant, name=f"l{i}_dense_w13")
-                act = g.silu_and_mul(gu, swiglu_limit=dense_swiglu_limit, next_is_fp8=has_fp8, name=f"l{i}_dense_act")
-                ffn = g.linear(act, f"{p}.mlp.down_proj.weight", out_dim=hidden_size, role="dense_row", weight_quant=weight_quant, name=f"l{i}_dense_w2")
 
-            return g.mhc4_post(h_mid, ffn, layer=i, name=f"l{i}_mhc_ffn_post") if residual_kind == "mhc4" else ffn
+            with g.scope(f"layers.{i}.mlp"):
+                ffn_in = (
+                    g.mhc4_pre(
+                        h_mid,
+                        (f"{p}.hc_ffn_base", f"{p}.hc_ffn_fn", f"{p}.hc_ffn_scale"),
+                        layer=i,
+                        sinkhorn_iters=sinkhorn_iters,
+                        name=f"l{i}_mhc_ffn_pre",
+                        result_name="mhc_input",
+                    )
+                    if residual_kind == "mhc4"
+                    else h_mid
+                )
+                f_norm = g.rms_norm(
+                    ffn_in,
+                    f"{p}.post_attention_layernorm.weight",
+                    eps=eps,
+                    name=f"l{i}_post_attn_norm",
+                    result_name="norm",
+                )
+
+                if _is_moe(i):
+                    ffn = moe_block(
+                        g,
+                        f_norm,
+                        prefix=f"{p}.mlp",
+                        layer=i,
+                        n_experts=n_routed_experts,
+                        topk=moe_topk,
+                        moe_intermediate_size=moe_inter,
+                        n_shared_experts=n_shared_experts,
+                        swiglu_limit=moe_swiglu_limit,
+                        routed_scaling_factor=routed_scaling,
+                        has_e_score_bias=has_e_score_bias,
+                        expand_expert_weights=expand_expert_weights,
+                        weight_quant=weight_quant,
+                        name_prefix=f"l{i}_moe",
+                    )
+                else:
+                    ffn = dense_swiglu_block(
+                        g,
+                        f_norm,
+                        prefix=f"{p}.mlp",
+                        layer=i,
+                        intermediate_size=dense_inter,
+                        swiglu_limit=dense_swiglu_limit,
+                        weight_quant=weight_quant,
+                        name_prefix=f"l{i}_dense",
+                    )
+
+                return (
+                    g.mhc4_post(h_mid, ffn, layer=i, name=f"l{i}_mhc_ffn_post", result_name="residual")
+                    if residual_kind == "mhc4"
+                    else g.residual_add(h_mid, ffn, name=f"l{i}_mlp_residual", layer=i, result_name="residual")
+                )
 
         h = g.repeat_layers(num_layers, h, _layer)
-        h_f = g.rms_norm(h, final_norm_key, eps=eps, name="final_norm")
-        logits = g.linear(h_f, lm_head_key, out_dim=vocab_size, role="replicated", weight_quant="bf16", name="lm_head")
+        with g.scope("output"):
+            h_f = g.rms_norm(h, final_norm_key, eps=eps, name="final_norm")
+            logits = g.linear(h_f, lm_head_key, out_dim=vocab_size, role="replicated", weight_quant="bf16", name="lm_head", result_name="logits")
         g.outputs = (logits,)
         return g
 

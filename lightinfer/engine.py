@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import torch
 
+from lightcompiler.frontend import ModelSpec, build_model_spec
 from lightinfer.config import EngineConfig
 from lightinfer.memory.radix_cache import RadixCache
 from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
 from lightinfer.plugins.builtin.kda_state import KDAStateManager
+from lightinfer.plugins.builtin.kv_state import StandardKVStateManager
 from lightinfer.plugins.loader import load_plugins
 from lightinfer.plugins.protocols import StateManager, get_scheduling_policy
 from lightinfer.runtime.overlap import OverlapExecutor
 from lightinfer.runtime.request import Request, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
 from lightinfer.runtime.worker import TPWorker
-from lightcompiler.specs.base import build_model_spec
 
 
 class LightEngine:
@@ -22,6 +23,7 @@ class LightEngine:
         self,
         cfg: EngineConfig,
         *,
+        spec: ModelSpec | None = None,
         device: torch.device | str = "cpu",
         num_dsa_pages: int = 1024,
         num_kda_slots: int = 128,
@@ -35,32 +37,47 @@ class LightEngine:
         if cfg.plugins:
             load_plugins(cfg.plugins)
 
-        # 2. Build declarative ModelSpec and instantiate its required StateManagers
-        self.spec = build_model_spec(cfg)
+        # 2. Build declarative ModelSpec and instantiate its declared StateManagers (model-agnostic)
+        self.spec = spec or build_model_spec(cfg)
         mcfg = cfg.model
-        self.state_managers: dict[str, StateManager] = {
-            "dsa_kv": DSAKVStateManager(
-                num_dsa_layers=mcfg.num_dsa_layers,
-                num_pages=num_dsa_pages,
-                page_size=cfg.memory.page_size,
-                kv_lora_rank=mcfg.kv_lora_rank,
-                qk_rope_head_dim=mcfg.qk_rope_head_dim,
-                index_head_dim=mcfg.index_head_dim,
-                device=self.device,
-                allocate_tensors=allocate_kv_tensors,
-            ),
-            "kda_state": KDAStateManager(
-                num_kda_layers=mcfg.num_kda_layers,
-                num_slots=num_kda_slots,
-                num_heads_per_rank=mcfg.num_attention_heads // cfg.parallel.tp_size,
-                head_dim=mcfg.kda_head_dim,
-                short_conv_k=mcfg.short_conv_kernel_size,
-                max_reqs=cfg.scheduler.max_running_requests,
-                replay_ring_capacity=cfg.spec.num_draft_tokens,
-                device=self.device,
-                allocate_tensors=allocate_kv_tensors,
-            ),
-        }
+        self.state_managers: dict[str, StateManager] = {}
+        for st in self.spec.states:
+            if st.manager_kind == "dsa_kv":
+                self.state_managers[st.name] = DSAKVStateManager(
+                    num_dsa_layers=len(st.layer_indices),
+                    num_pages=num_dsa_pages,
+                    page_size=cfg.memory.page_size,
+                    kv_lora_rank=mcfg.kv_lora_rank,
+                    qk_rope_head_dim=mcfg.qk_rope_head_dim,
+                    index_head_dim=mcfg.index_head_dim,
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=allocate_kv_tensors,
+                )
+            elif st.manager_kind == "kda_state":
+                self.state_managers[st.name] = KDAStateManager(
+                    num_kda_layers=len(st.layer_indices),
+                    num_slots=num_kda_slots,
+                    num_heads_per_rank=mcfg.num_attention_heads // max(1, cfg.parallel.tp_size),
+                    head_dim=mcfg.kda_head_dim,
+                    short_conv_k=mcfg.short_conv_kernel_size,
+                    max_reqs=cfg.scheduler.max_running_requests,
+                    replay_ring_capacity=cfg.spec.num_draft_tokens,
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=allocate_kv_tensors,
+                )
+            elif st.manager_kind == "kv_cache":
+                self.state_managers[st.name] = StandardKVStateManager(
+                    num_layers=len(st.layer_indices),
+                    num_pages=num_dsa_pages,
+                    page_size=cfg.memory.page_size,
+                    num_kv_heads_per_rank=max(1, mcfg.num_attention_heads // max(1, cfg.parallel.tp_size)),
+                    head_dim=max(2, self.spec.hidden_size // max(1, mcfg.num_attention_heads)),
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=allocate_kv_tensors,
+                )
 
         self.radix_cache = RadixCache(
             state_managers=self.state_managers,

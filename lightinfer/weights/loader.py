@@ -10,10 +10,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import lightops
 import torch
 
-from lightcompiler.parallelism import resolve_weight_shard
-from lightcompiler.specs.base import ModelSpec, WeightSpec
+from lightcompiler.passes.core.parallelism import resolve_weight_shard
+from lightcompiler.frontend import ModelSpec, WeightSpec
 from lightinfer.config import EngineConfig
 
 
@@ -57,89 +58,121 @@ def _infer_extra_shard_mode(key: str, tp_size: int) -> str | None:
     return None
 
 
+def _pack_concat_with_views(
+    store: WeightStore,
+    source_keys: tuple[str, ...],
+    packed_key: str,
+    *,
+    splits_meta_key: str | None = None,
+) -> bool:
+    """Concatenate sibling weights along dim=0 and preserve zero-copy slice views for original keys.
+
+    Keeping zero-copy views allows disabling `horizontal_gemm_fusion` for A/B testing or
+    hot-reloading unfused forwards against the exact same GPU-resident WeightStore with zero extra VRAM.
+    """
+    if not all(k in store for k in source_keys):
+        return False
+    tensors = [store[k] for k in source_keys]
+    splits = tuple(t.shape[0] for t in tensors)
+    fused = torch.cat(tensors, dim=0).contiguous()
+    store[packed_key] = fused
+    if splits_meta_key is not None:
+        store.meta[splits_meta_key] = splits
+    offset = 0
+    for k, sz in zip(source_keys, splits, strict=True):
+        store[k] = fused[offset : offset + sz]
+        offset += sz
+
+    scale_keys = tuple(f"{k}_scale_inv" for k in source_keys)
+    if all(sk in store for sk in scale_keys):
+        s_tensors = [store[sk] for sk in scale_keys]
+        s_splits = tuple(t.shape[0] for t in s_tensors)
+        s_fused = torch.cat(s_tensors, dim=0).contiguous()
+        store[f"{packed_key}_scale_inv"] = s_fused
+        s_off = 0
+        for sk, sz in zip(scale_keys, s_splits, strict=True):
+            store[sk] = s_fused[s_off : s_off + sz]
+            s_off += sz
+    return True
+
+
 def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) -> None:
-    """Pre-fuse gate_proj + up_proj -> w13 and stack MoE routed experts [E, ...]."""
+    """Pre-fuse sibling weights (w13, qkvfgb, qkv) with zero-copy slice views + stack MoE experts."""
     m = cfg.model
+
+    # Discover all layer prefixes present in the WeightStore (model-agnostic!)
+    layer_prefixes: list[str] = []
+    seen_prefixes: set[str] = set()
+    for k in store:
+        if ".layers." in k:
+            head, rest = k.split(".layers.", 1)
+            layer_str = rest.split(".", 1)[0]
+            pfx = f"{head}.layers.{layer_str}"
+            if pfx not in seen_prefixes:
+                seen_prefixes.add(pfx)
+                layer_prefixes.append(pfx)
+    # Fallback to canonical GLM prefix if needed
     for layer in range(num_layers):
-        p = f"model.language_model.layers.{layer}"
+        pfx = f"model.language_model.layers.{layer}"
+        if pfx not in seen_prefixes:
+            seen_prefixes.add(pfx)
+            layer_prefixes.append(pfx)
 
-        # 1. Dense FFN (Layers 0..first_k_dense_replace-1)
-        if not m.is_moe_layer(layer):
-            gk = f"{p}.mlp.gate_proj.weight"
-            uk = f"{p}.mlp.up_proj.weight"
-            if gk in store and uk in store:
-                store[f"{p}.mlp.w13.weight"] = torch.cat([store.pop(gk), store.pop(uk)], dim=0).contiguous()
-                gsk, usk = f"{gk}_scale_inv", f"{uk}_scale_inv"
-                if gsk in store and usk in store:
-                    store[f"{p}.mlp.w13.weight_scale_inv"] = torch.cat(
-                        [store.pop(gsk), store.pop(usk)], dim=0
-                    ).contiguous()
-        else:
-            # 2. MoE Shared Expert
-            sgk = f"{p}.mlp.shared_experts.gate_proj.weight"
-            suk = f"{p}.mlp.shared_experts.up_proj.weight"
-            if sgk in store and suk in store:
-                store[f"{p}.mlp.shared_experts.w13.weight"] = torch.cat(
-                    [store.pop(sgk), store.pop(suk)], dim=0
-                ).contiguous()
-                sgsk, susk = f"{sgk}_scale_inv", f"{suk}_scale_inv"
-                if sgsk in store and susk in store:
-                    store[f"{p}.mlp.shared_experts.w13.weight_scale_inv"] = torch.cat(
-                        [store.pop(sgsk), store.pop(susk)], dim=0
-                    ).contiguous()
+    for p in layer_prefixes:
+        # 1. Dense FFN: gate_proj + up_proj -> w13 (preserving zero-copy views)
+        _pack_concat_with_views(
+            store,
+            (f"{p}.mlp.gate_proj.weight", f"{p}.mlp.up_proj.weight"),
+            f"{p}.mlp.w13.weight",
+        )
 
-            # 3. MoE Routed Experts: stack [E_local, 2*inter, H] and [E_local, H, inter]
-            w13_list: list[torch.Tensor] = []
-            w13_s_list: list[torch.Tensor] = []
-            w2_list: list[torch.Tensor] = []
-            w2_s_list: list[torch.Tensor] = []
-            for e in range(m.n_routed_experts):
-                egk = f"{p}.mlp.experts.{e}.gate_proj.weight"
-                euk = f"{p}.mlp.experts.{e}.up_proj.weight"
-                edk = f"{p}.mlp.experts.{e}.down_proj.weight"
-                if egk not in store:
+        # 2. MoE Shared Expert: gate_proj + up_proj -> w13 (preserving zero-copy views)
+        _pack_concat_with_views(
+            store,
+            (f"{p}.mlp.shared_experts.gate_proj.weight", f"{p}.mlp.shared_experts.up_proj.weight"),
+            f"{p}.mlp.shared_experts.w13.weight",
+        )
+
+        # 3. MoE Routed Experts: stack [E_local, 2*inter, H] and [E_local, H, inter]
+        w13_list: list[torch.Tensor] = []
+        w13_s_list: list[torch.Tensor] = []
+        w2_list: list[torch.Tensor] = []
+        w2_s_list: list[torch.Tensor] = []
+        for e in range(m.n_routed_experts):
+            egk = f"{p}.mlp.experts.{e}.gate_proj.weight"
+            euk = f"{p}.mlp.experts.{e}.up_proj.weight"
+            edk = f"{p}.mlp.experts.{e}.down_proj.weight"
+            if egk not in store:
+                continue
+            w13_list.append(torch.cat([store.pop(egk), store.pop(euk)], dim=0))
+            w2_list.append(store.pop(edk))
+            egsk, eusk, edsk = f"{egk}_scale_inv", f"{euk}_scale_inv", f"{edk}_scale_inv"
+            if egsk in store and eusk in store:
+                w13_s_list.append(torch.cat([store.pop(egsk), store.pop(eusk)], dim=0))
+            if edsk in store:
+                w2_s_list.append(store.pop(edsk))
+
+        if w13_list:
+            store[f"{p}.mlp.experts.w13.weight"] = torch.stack(w13_list, dim=0).contiguous()
+            store[f"{p}.mlp.experts.w2.weight"] = torch.stack(w2_list, dim=0).contiguous()
+            for projection, scales in (("w13", w13_s_list), ("w2", w2_s_list)):
+                if not scales:
                     continue
-                w13_list.append(torch.cat([store.pop(egk), store.pop(euk)], dim=0))
-                w2_list.append(store.pop(edk))
-                egsk, eusk, edsk = f"{egk}_scale_inv", f"{euk}_scale_inv", f"{edk}_scale_inv"
-                if egsk in store and eusk in store:
-                    w13_s_list.append(torch.cat([store.pop(egsk), store.pop(eusk)], dim=0))
-                if edsk in store:
-                    w2_s_list.append(store.pop(edsk))
+                prefix = f"{p}.mlp.experts.{projection}"
+                scale = torch.stack(scales, dim=0).contiguous()
+                store[f"{prefix}.weight_scale_inv"] = scale
+                groups, n, k_dim = store[f"{prefix}.weight"].shape
+                if (
+                    not scale.is_cuda or n % 128 or k_dim % 128
+                    or scale.shape != (groups, n // 128, k_dim // 128)
+                ):
+                    continue
+                try:
+                    store[f"{prefix}.sfb_packed"] = lightops.ops.pack_sf_ue8m0(scale)
+                except (ImportError, AttributeError, ValueError, RuntimeError):
+                    continue
 
-            if w13_list:
-                store[f"{p}.mlp.experts.w13.weight"] = torch.stack(w13_list, dim=0).contiguous()
-                store[f"{p}.mlp.experts.w2.weight"] = torch.stack(w2_list, dim=0).contiguous()
-                if w13_s_list:
-                    w13_s = torch.stack(w13_s_list, dim=0).contiguous()
-                    store[f"{p}.mlp.experts.w13.weight_scale_inv"] = w13_s
-                    if w13_s.is_cuda:
-                        try:
-                            import lightops._lightops_C  # noqa: F401
-
-                            g_e, n13, k13 = store[f"{p}.mlp.experts.w13.weight"].shape
-                            k_sf = (k13 // 128 + 3) // 4
-                            sfb = torch.empty((k_sf, g_e * n13), dtype=torch.int32, device=w13_s.device)
-                            torch.ops._lightops_C.pack_sf_ue8m0(w13_s, sfb, True)
-                            store[f"{p}.mlp.experts.w13.sfb_packed"] = sfb
-                        except Exception:
-                            pass
-                if w2_s_list:
-                    w2_s = torch.stack(w2_s_list, dim=0).contiguous()
-                    store[f"{p}.mlp.experts.w2.weight_scale_inv"] = w2_s
-                    if w2_s.is_cuda:
-                        try:
-                            import lightops._lightops_C  # noqa: F401
-
-                            g_e, n2, k2 = store[f"{p}.mlp.experts.w2.weight"].shape
-                            k_sf = (k2 // 128 + 3) // 4
-                            sfb = torch.empty((k_sf, g_e * n2), dtype=torch.int32, device=w2_s.device)
-                            torch.ops._lightops_C.pack_sf_ue8m0(w2_s, sfb, True)
-                            store[f"{p}.mlp.experts.w2.sfb_packed"] = sfb
-                        except Exception:
-                            pass
-
-        # 4. Pre-split DSA kv_b_proj into w_uk [H_local, qk_nope, kv_lora] & w_uv [H_local, v_dim, kv_lora]
+        # 4. Pre-split DSA kv_b_proj into w_uk & w_uv
         kv_bk = f"{p}.self_attn.kv_b_proj.weight"
         if kv_bk in store:
             kv_b = store[kv_bk]
@@ -158,8 +191,7 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
             if ck in store and store[ck].ndim == 3:
                 store[ck] = store[ck].squeeze(1).contiguous()
 
-        # 6. Generic horizontal projection fusion: pack same-input KDA projections into 1 GEMM
-        #    [q_proj, k_proj, v_proj, f_a_proj, g_a_proj, b_proj] all share input h_norm!
+        # 6. Horizontal projection packing (KDA 6-way qkvfgb or standard GQA 3-way qkv), keeping slice views
         kda_keys = (
             f"{p}.self_attn.q_proj.weight",
             f"{p}.self_attn.k_proj.weight",
@@ -168,10 +200,23 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
             f"{p}.self_attn.g_a_proj.weight",
             f"{p}.self_attn.b_proj.weight",
         )
-        if all(k in store for k in kda_keys):
-            tensors = [store.pop(k) for k in kda_keys]
-            store[f"{p}.self_attn.qkvfgb_proj.weight"] = torch.cat(tensors, dim=0).contiguous()
-            store.meta[f"{p}.self_attn.qkvfgb_splits"] = tuple(t.shape[0] for t in tensors)
+        if not _pack_concat_with_views(
+            store,
+            kda_keys,
+            f"{p}.self_attn.qkvfgb_proj.weight",
+            splits_meta_key=f"{p}.self_attn.qkvfgb_splits",
+        ):
+            gqa_keys = (
+                f"{p}.self_attn.q_proj.weight",
+                f"{p}.self_attn.k_proj.weight",
+                f"{p}.self_attn.v_proj.weight",
+            )
+            _pack_concat_with_views(
+                store,
+                gqa_keys,
+                f"{p}.self_attn.qkv_proj.weight",
+                splits_meta_key=f"{p}.self_attn.qkv_splits",
+            )
 
 
 def load_safetensors_weights(

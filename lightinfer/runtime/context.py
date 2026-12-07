@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-from lightops.common.workspace import Workspace
+from lightops import Workspace
 
 
 @dataclass
@@ -49,6 +49,10 @@ class ExecContext:
     rope_sin: torch.Tensor | None = None
     graph_breaks: list[str] = field(default_factory=list)
     probes: dict[str, tuple[float, float]] = field(default_factory=dict)
+    capture_probe_tensors: bool = False
+    probe_tensors: dict[str, torch.Tensor] = field(default_factory=dict)
+    probe_order: list[str] = field(default_factory=list)
+    probe_hook: Any = None
 
     @classmethod
     def create(
@@ -103,6 +107,18 @@ class ExecContext:
     def graph_break(self, reason: str) -> None:
         self.graph_breaks.append(reason)
 
+    def clear_probes(self) -> None:
+        self.probes.clear()
+        self.probe_tensors.clear()
+        self.probe_order.clear()
+
     def record_probe(self, name: str, tensor: torch.Tensor) -> None:
+        if self.probe_hook is not None:
+            patched = self.probe_hook(name, tensor)
+            if patched is not None:
+                tensor = patched
         t = tensor.detach().float()
         self.probes[name] = (float(t.mean().item()), float(t.std().item()))
+        if self.capture_probe_tensors:
+            self.probe_tensors[name] = tensor.detach().clone().cpu()
+            self.probe_order.append(name)

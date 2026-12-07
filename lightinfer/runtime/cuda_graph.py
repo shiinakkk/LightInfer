@@ -60,6 +60,16 @@ class CudaGraphRunner:
     def replay_decode(self, batch_size: int) -> None:
         self._decode_graphs[batch_size].replay()
 
+    def captured_batch_sizes(self) -> tuple[int, ...]:
+        return tuple(sorted(self._decode_graphs.keys()))
+
     def clear(self) -> None:
+        import gc
+
+        if torch.cuda.is_available() and self._decode_graphs:
+            torch.cuda.synchronize()
         self._decode_graphs.clear()
         self._graph_pool = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

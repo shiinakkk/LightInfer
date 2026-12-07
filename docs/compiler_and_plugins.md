@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | **Level 1: Model Onboarding** | Onboard a new architecture / checkpoint (GLM, DeepSeek, Qwen, LLaMA) | ~100-line declarative **Macro-IR Model Spec** (+ pure PyTorch `reference` op in `LightOps` if a novel math op exists). Zero engine code touched. |
 | **Level 2: Frontier Systems / Algo Research** | Implement **`HiSparse`**, **`ReplaySSM`**, **`BV` (Block Verify)**, **`MTP`**, custom overlap/eviction | Standalone **Plugin `.py` file** (`--plugins my_plugin.py`) implementing 1–2 orthogonal microkernel protocols + stateless kernels in `LightOps`. Zero core engine forks. |
-| **Level 3: Extreme Manual Tuning (Escape Hatch)** | Hand-tune every microsecond on a specific model | `--dump-generated` exports the compiler's clean, flat `forward_{prefill,decode,verify}.py` for direct manual editing while keeping the full runtime, scheduler, and `LightOps`. |
+| **Level 3: Edit the generated forward** | Inspect or tune the Python calls for a model | `python -m lightinfer.export_forward` saves the same three phase functions that the runner compiles. Repeated layers share a loop body; `--unroll-layers` prints every layer separately. |
 
 ---
 
@@ -55,6 +55,30 @@ Before allocating a single byte of GPU memory or loading 306 GB of weights, Pass
 - **Precision & Scale Integrity**: Every FP8 weight has matching `.weight_scale_inv` with exact `ceil(M/128) × ceil(K/128)` shape.
 - **Parallelism Invariants**: All TP-sharded dimensions divide cleanly by `tp_size` and FP8 block alignment (`128`).
 - **End-to-End Symbolic Shape Closure**: Propagates `[T, H]`, `[B, S, H]`, and state tensor shapes across all 45 layers + MTP head.
+
+### 2.5 Naming tensors in the generated forward
+
+In a Python model spec, use `g.scope` for the module and `result_name` for the tensor's role:
+
+```python
+with g.scope(f"layers.{i}.self_attn"):
+    norm = g.rms_norm(hidden, f"model.language_model.layers.{i}.input_layernorm.weight",
+                      name=f"l{i}_input_norm", result_name="norm")
+```
+
+The default forward uses a Python layer loop when codegen can preserve the data flow of the lowered graph. Attention and MLP have separate sections. TP reductions write back to the input variable when the IR rebinds the same value. The layer-specific IR names, checkpoint keys, phase-specific kernels and cross-layer mHC fusions are preserved. A graph that does not fit the loop is emitted unchanged in its unrolled form.
+
+Generated forwards call `lightops.ops.*` directly alongside model-agnostic runtime helpers in [runtime execution](../lightinfer/runtime/execution.py) (e.g. `symmetric_output_view`, `split_last`, `enter_aux_stream`). There is no model-specific runtime execution module.
+
+To generate the GLM TP4 example, inspect its `PassManager` execution plan, and check it independently (no GPU or checkpoint needed):
+
+```shell
+python -m lightinfer.export_forward --tp 4 --output-dir ./glm53_tp4_forward --explain
+python -m lightinfer.export_forward --tp 4 --output-dir ./glm53_tp4_forward --check
+python -m lightinfer.export_forward --tp 4 --output-dir ./glm53_no_hgemm --disable-fusion horizontal_gemm_fusion
+```
+
+`--check` recompiles and compares the exact bytes without writing. To inspect one layer, export to a separate directory with `--unroll-layers` (Python API: `compile_model_spec(spec, cfg, unroll_layers=True)`). In that version the example above produces `layer0_attn_norm` under `# layers.0.self_attn`.
 
 ---
 

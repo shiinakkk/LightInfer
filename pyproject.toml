@@ -28,10 +28,10 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["lightinfer*", "lightcompiler*"]
+include = ["lightinfer*", "lightcompiler*", "models*"]
 
 [tool.setuptools.package-data]
-"lightcompiler.specs" = ["yaml/*.yaml"]
+"models" = ["yaml/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

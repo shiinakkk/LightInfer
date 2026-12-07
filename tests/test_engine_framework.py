@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
 from lightinfer.plugins.builtin.kda_state import KDAStateManager
 from lightinfer.runtime.request import Request, RequestStatus, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
-from lightcompiler.specs import build_model_spec, load_model_spec_from_yaml
+from lightcompiler.frontend import build_model_spec, load_model_spec_from_yaml
 
 
 def test_glm5_next_spec_0gpu_static_verification() -> None:
@@ -50,7 +51,7 @@ def test_glm5_next_spec_0gpu_static_verification() -> None:
 def test_compiler_two_level_lowering_and_codegen(tmp_path: Path) -> None:
     cfg = EngineConfig()
     spec = build_model_spec(cfg)
-    artifact = compile_model_spec(spec, cfg, emit_probes=True)
+    artifact = compile_model_spec(spec, cfg, emit_probes=True, unroll_layers=True)
 
     isa = set(lightops.ops.list_isa().keys())
     for phase in ("prefill", "decode", "verify"):
@@ -76,9 +77,19 @@ def test_compiler_two_level_lowering_and_codegen(tmp_path: Path) -> None:
     # Verify readable escape-hatch codegen dump
     dumped = artifact.dump(tmp_path)
     src = dumped.read_text(encoding="utf-8")
-    assert "def forward_prefill(" in src
-    assert "def forward_decode(" in src
-    assert "def forward_verify(" in src
+    _, prefill, decode, verify = src.split("def forward_")
+    assert prefill.endswith("\n\n\n") and decode.endswith("\n\n\n")
+    headings = ["Embedding", "layers.0.self_attn", "layers.0.mlp", "layers.1.self_attn", "Output"]
+    for phase, body in zip(("prefill", "decode", "verify"), (prefill, decode, verify)):
+        assert body.startswith(f"{phase}(")
+        offsets = [body.index(f"\n\n    # {heading}\n") for heading in headings]
+        assert offsets == sorted(offsets)
+
+    locals_in_decode = set(artifact.compile_module().forward_decode.__code__.co_varnames)
+    assert {
+        "layer0_attn_norm", "layer0_attn_combine_mix", "layer0_mlp_gate_up",
+        "layer3_mlp_router_logits", "layer3_mlp_topk_indices", "logits",
+    } <= locals_in_decode
     assert "lightops.ops.kda_replayssm_verify" in src
     assert "ctx.record_probe(" in src
 
@@ -258,7 +269,7 @@ ffn_kind: dense
 
 
 def test_glm5_3_flash_yaml_matches_python_spec_exactly() -> None:
-    yaml_path = Path(__file__).resolve().parents[1] / "lightcompiler" / "specs" / "yaml" / "glm5_3_flash.yaml"
+    yaml_path = Path(__file__).resolve().parents[1] / "models" / "yaml" / "glm5_3_flash.yaml"
     cfg = EngineConfig()
     py_spec = build_model_spec(cfg)
     yaml_spec = load_model_spec_from_yaml(yaml_path, cfg)
@@ -271,6 +282,14 @@ def test_glm5_3_flash_yaml_matches_python_spec_exactly() -> None:
     # Both compile to the exact same lowered/parallelized/fused operator sequence
     py_art = compile_model_spec(py_spec, cfg)
     yaml_art = compile_model_spec(yaml_spec, cfg)
+    assert py_art.forward_source == yaml_art.forward_source
+    functions = [node for node in ast.parse(py_art.forward_source).body if isinstance(node, ast.FunctionDef)]
+    for phase in ("prefill", "decode", "verify"):
+        forward = next(fn for fn in functions if fn.name == f"forward_{phase}")
+        assert any(isinstance(node, ast.For) for node in ast.walk(forward)), phase
+    # A cosmetic loop around a still-unrolled 45-layer body is not a compact export.
+    unrolled_art = compile_model_spec(py_spec, cfg, unroll_layers=True)
+    assert len(py_art.forward_source) < len(unrolled_art.forward_source) // 2
     for phase in ("prefill", "decode", "verify"):
         py_ops = [(n.name, n.target_lightop) for n in py_art.phase_graphs[phase].nodes]
         yaml_ops = [(n.name, n.target_lightop) for n in yaml_art.phase_graphs[phase].nodes]
