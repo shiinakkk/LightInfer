@@ -426,3 +426,208 @@ def test_pass_manager_auto_discovery_ordering_explain_and_ssa_check() -> None:
             compile_model_spec(build_model_spec(cfg), cfg)
     finally:
         unregister_rule("_test_broken_ssa_rule")
+
+
+def test_online_kernel_hot_reload_weight_resident_and_graph_recapture(tmp_path: Path) -> None:
+    cfg = _tiny_glm_config()
+    runner = ModelRunner(cfg, device="cpu", workspace_bytes=4 * 1024 * 1024)
+    runner.load_weights(dummy=True)
+    runner.init_states(num_kda_slots=8, num_dsa_pages=32, kv_dtype=torch.bfloat16)
+    weights_id = id(runner.weights)
+    init_snap = runner.snapshot_states()
+
+    prompt = torch.tensor([1, 3, 7, 15], dtype=torch.long)
+    try:
+        base_logits = runner.prefill(prompt, req_id="k0").detach().clone()
+
+        # 1. Hot-reload an equivalent rms_norm kernel (weights & forward completely untouched)
+        kfile = tmp_path / "hot_rms.py"
+        kfile.write_text(
+            """
+import torch
+from lightops.dispatch.registry import register_kernel
+
+@register_kernel(
+    op="rms_norm",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=99,
+)
+def rms_norm_hot(x, weight, eps=1e-6, out=None):
+    xf = x.to(torch.float32)
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    res = (xf * inv * weight.to(torch.float32)).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+""",
+            encoding="utf-8",
+        )
+        res_eq = runner.reload_kernel_from_file(kfile)
+        assert res_eq.ok, res_eq.error
+        assert id(runner.weights) == weights_id
+        assert ("rms_norm", "reference") in runner.list_hot_kernels()
+
+        runner.restore_states(init_snap)
+        eq_logits = runner.prefill(prompt, req_id="k0").detach().clone()
+        assert torch.allclose(eq_logits.float(), base_logits.float(), atol=1e-4, rtol=1e-4)
+
+        # 2. Hot-reload a perturbed version of the same file -> output shifts immediately
+        kfile.write_text(
+            """
+import torch
+from lightops.dispatch.registry import register_kernel
+
+@register_kernel(
+    op="rms_norm",
+    backend="reference",
+    arches=("any",),
+    dtypes=("any",),
+    phases=("prefill", "decode", "verify"),
+    priority=99,
+)
+def rms_norm_shifted(x, weight, eps=1e-6, out=None):
+    xf = x.to(torch.float32)
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    res = (xf * inv * weight.to(torch.float32) * 1.5).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+""",
+            encoding="utf-8",
+        )
+        res_shift = runner.reload_kernel_from_file(kfile)
+        assert res_shift.ok, res_shift.error
+        runner.restore_states(init_snap)
+        shift_logits = runner.prefill(prompt, req_id="k0").detach().clone()
+        assert (shift_logits.float() - base_logits.float()).abs().max().item() > 1e-2
+
+        # 3. Broken kernel file rolls back atomically without clobbering active hot kernel
+        broken_kfile = tmp_path / "broken_kernel.py"
+        broken_kfile.write_text("def syntax_error(:\n    pass\n", encoding="utf-8")
+        res_bad = runner.reload_kernel_from_file(broken_kfile)
+        assert not res_bad.ok and res_bad.error
+        runner.restore_states(init_snap)
+        still_shift = runner.prefill(prompt, req_id="k0").detach().clone()
+        assert torch.equal(still_shift, shift_logits)
+
+        # 4. CUDA Graph invalidation & recapture hook (plus rollback if recapture fails)
+        recap_calls: list[tuple[int, ...]] = []
+        orig_capture = runner.capture_decode_graphs
+
+        def _fake_capture(batch_sizes=(1,), *, max_pages=64):
+            recap_calls.append(tuple(batch_sizes))
+            for bs in batch_sizes:
+                runner.cuda_graph._decode_graphs[bs] = object()  # type: ignore[assignment]
+            return list(batch_sizes)
+
+        runner.capture_decode_graphs = _fake_capture  # type: ignore[method-assign]
+        runner.cuda_graph._decode_graphs[1] = object()  # type: ignore[assignment]
+        runner.cuda_graph._decode_graphs[4] = object()  # type: ignore[assignment]
+        try:
+            res_recap = runner.reload_kernel_from_file(kfile, recapture_graphs=True)
+            assert res_recap.ok and res_recap.recaptured_buckets == (1, 4)
+            assert recap_calls == [(1, 4)]
+
+            # Simulate capture failure on a bad kernel -> kernel registry rolls back to previous
+            fail_once = {"flag": True}
+
+            def _failing_capture(batch_sizes=(1,), *, max_pages=64):
+                if fail_once["flag"]:
+                    fail_once["flag"] = False
+                    raise RuntimeError("simulated host sync during capture")
+                return _fake_capture(batch_sizes, max_pages=max_pages)
+
+            runner.capture_decode_graphs = _failing_capture  # type: ignore[method-assign]
+            res_fail_cap = runner.reload_kernel_fn(
+                "rms_norm", lambda x, weight, eps=1e-6, out=None: torch.zeros_like(x), recapture_graphs=True
+            )
+            assert not res_fail_cap.ok
+            assert "rolled back" in (res_fail_cap.error or "")
+            # Previous shifted kernel is still active after rollback
+            runner.restore_states(init_snap)
+            after_rb = runner.prefill(prompt, req_id="k0").detach().clone()
+            assert torch.equal(after_rb, shift_logits)
+        finally:
+            runner.cuda_graph._decode_graphs.clear()
+            runner.capture_decode_graphs = orig_capture  # type: ignore[method-assign]
+
+        # 5. Restore returns exact bit-identical baseline logits
+        runner.restore_kernel("rms_norm")
+        assert runner.list_hot_kernels() == {}
+        runner.restore_states(init_snap)
+        restored_logits = runner.prefill(prompt, req_id="k0").detach().clone()
+        assert torch.equal(restored_logits, base_logits)
+    finally:
+        runner.restore_kernel()
+
+
+def test_one_click_ab_compare_for_hot_reloaded_kernel(tmp_path: Path) -> None:
+    cfg = _tiny_glm_config()
+    runner = ModelRunner(cfg, device="cpu", workspace_bytes=4 * 1024 * 1024)
+    runner.load_weights(dummy=True)
+    runner.init_states(num_kda_slots=8, num_dsa_pages=32, kv_dtype=torch.bfloat16)
+
+    equiv_kfile = tmp_path / "equiv_rms.py"
+    equiv_kfile.write_text(
+        """
+import torch
+def rms_norm(x, weight, eps=1e-6, out=None):
+    xf = x.float()
+    res = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+""",
+        encoding="utf-8",
+    )
+
+    ab_ok = run_ab_compare(
+        runner,
+        [1, 3, 7, 15],
+        candidate_kernel_file=equiv_kfile,
+        candidate_kernel_op="rms_norm",
+        decode_steps=2,
+        atol=1e-4,
+        rtol=1e-4,
+        measure_timing=True,
+        warmup=1,
+        measure_iters=1,
+    )
+    assert ab_ok.all_passed, ab_ok.format_summary()
+    assert ab_ok.baseline_ms is not None and ab_ok.candidate_ms is not None
+    assert "Hot-reloaded kernel(s): rms_norm" in ab_ok.format_summary()
+    # A/B leaves zero residual kernel overrides
+    assert runner.list_hot_kernels() == {}
+
+    perturbed_kfile = tmp_path / "perturbed_rms.py"
+    perturbed_kfile.write_text(
+        """
+import torch
+def rms_norm(x, weight, eps=1e-6, out=None):
+    xf = x.float()
+    res = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps) * weight.float() * 2.0).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+""",
+        encoding="utf-8",
+    )
+
+    ab_diff = run_ab_compare(
+        runner,
+        [1, 3, 7, 15],
+        candidate_kernel_file=perturbed_kfile,
+        candidate_kernel_op="rms_norm",
+        decode_steps=1,
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    assert not ab_diff.all_passed
+    assert runner.list_hot_kernels() == {}

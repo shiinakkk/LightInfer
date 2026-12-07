@@ -1,15 +1,26 @@
 from __future__ import annotations
 
-import importlib.util
+import linecache
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import lightops
 import torch
+from lightops.dispatch.hot_reload import (
+    KernelReloadRecord,
+    list_hot_kernels as _lo_list_hot_kernels,
+    reload_kernel_fn as _lo_reload_kernel_fn,
+    reload_kernel_from_cu as _lo_reload_kernel_from_cu,
+    reload_kernel_from_file as _lo_reload_kernel_from_file,
+    restore_all_kernels as _lo_restore_all_kernels,
+    restore_kernel as _lo_restore_kernel,
+    restore_kernel_registry as _lo_restore_kernel_registry,
+    snapshot_kernel_registry as _lo_snapshot_kernel_registry,
+)
 
 from lightcompiler.codegen import CompiledModelArtifact
 from lightcompiler.compile import compile_model_spec
@@ -49,16 +60,28 @@ class ReloadResult:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class KernelReloadResult:
+    """Result of an atomic (and TP-synchronized) online LightOps kernel hot-reload."""
+
+    ok: bool
+    records: tuple[KernelReloadRecord, ...] = ()
+    recaptured_buckets: tuple[int, ...] = ()
+    error: str | None = None
+
+
 def _load_forward_module_from_file(path: Path, unique_name: str) -> tuple[types.ModuleType, str]:
-    source = path.read_text(encoding="utf-8")
-    spec = importlib.util.spec_from_file_location(unique_name, str(path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load Python module spec from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    # Execute without polluting sys.modules permanently
+    file_path = path.resolve()
+    source = file_path.read_text(encoding="utf-8")
+    linecache.checkcache(str(file_path))
+    code_obj = compile(source, str(file_path), "exec")
+    mod = types.ModuleType(unique_name)
+    mod.__file__ = str(file_path)
+    mod.__package__ = ""
+    # Execute without polluting sys.modules permanently and bypass .pyc mtime caches
     sys.modules[unique_name] = mod
     try:
-        spec.loader.exec_module(mod)
+        exec(code_obj, mod.__dict__)
     finally:
         sys.modules.pop(unique_name, None)
     for fn_name in ("forward_prefill", "forward_decode", "forward_verify"):
@@ -162,6 +185,17 @@ class ModelRunner:
         flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=self.device)
         dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.ctx.tp_group)
         return bool(int(flag.item()) == 1)
+
+    def invalidate_and_recapture_graphs(self, *, recapture_graphs: bool = True) -> tuple[int, ...]:
+        """Safely clear captured CUDA Graphs (releasing private graph pool) and optionally recapture."""
+        prev_buckets = self.cuda_graph.captured_batch_sizes()
+        if prev_buckets:
+            self.cuda_graph.clear()
+            self._decode_graph_buffers.clear()
+        if recapture_graphs and prev_buckets and self.weights is not None and self.states:
+            recaptured = self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+            return tuple(recaptured)
+        return ()
 
     def _activate_slot_internal(self, slot: ForwardSlot, *, recapture_graphs: bool) -> tuple[int, ...]:
         prev_buckets = self.cuda_graph.captured_batch_sizes()
@@ -293,6 +327,214 @@ class ModelRunner:
         if activate:
             recaptured = self._activate_slot_internal(new_slot, recapture_graphs=recapture_graphs)
         return ReloadResult(ok=True, slot=slot, generation=next_gen, recaptured_buckets=recaptured)
+
+    # ------------------------------------------------------------------
+    # Online LightOps Kernel Hot-Reload (Weight-Resident + Graph Safe)
+    # ------------------------------------------------------------------
+
+    def _finish_kernel_reload(
+        self,
+        snap: Any,
+        records: list[KernelReloadRecord] | None,
+        err_msg: str | None,
+        *,
+        recapture_graphs: bool,
+    ) -> KernelReloadResult:
+        all_ok = self._tp_all_ok(records is not None)
+        if not all_ok or records is None:
+            _lo_restore_kernel_registry(snap)
+            return KernelReloadResult(
+                ok=False,
+                error=err_msg or "Peer TP rank failed to hot-reload kernel; rolled back",
+            )
+
+        prev_buckets = self.cuda_graph.captured_batch_sizes()
+        recap_err: str | None = None
+        recaptured: tuple[int, ...] = ()
+        try:
+            recaptured = self.invalidate_and_recapture_graphs(recapture_graphs=recapture_graphs)
+        except Exception as exc:
+            recap_err = f"{type(exc).__name__}: {exc}"
+
+        recap_ok = self._tp_all_ok(recap_err is None)
+        if not recap_ok:
+            _lo_restore_kernel_registry(snap)
+            self.cuda_graph.clear()
+            self._decode_graph_buffers.clear()
+            if recapture_graphs and prev_buckets and self.weights is not None and self.states:
+                try:
+                    self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+                except Exception:
+                    pass
+            return KernelReloadResult(
+                ok=False,
+                error=(
+                    f"CUDA Graph recapture failed after kernel reload (rolled back): {recap_err}"
+                    if recap_err
+                    else "Peer TP rank failed CUDA Graph recapture after kernel reload; rolled back"
+                ),
+            )
+
+        return KernelReloadResult(
+            ok=True,
+            records=tuple(records),
+            recaptured_buckets=recaptured,
+        )
+
+    def reload_kernel_from_file(
+        self,
+        path: str | Path,
+        *,
+        op: str | None = None,
+        backend: str | None = None,
+        fn_name: str | None = None,
+        arches: tuple[str, ...] | None = None,
+        dtypes: tuple[str, ...] | None = None,
+        phases: tuple[str, ...] | None = None,
+        priority: int | None = None,
+        graph_safe: bool | None = None,
+        force_select: bool = True,
+        recapture_graphs: bool = True,
+    ) -> KernelReloadResult:
+        """Atomically hot-reload a Python/Triton/TileLang LightOps kernel without reloading weights.
+
+        Invalidates and recaptures any active decode CUDA Graphs so the new kernel is recorded
+        into the graph. Automatically rolls back across all TP ranks on load or recapture failure.
+        """
+        snap = _lo_snapshot_kernel_registry()
+        records: list[KernelReloadRecord] | None = None
+        err_msg: str | None = None
+        try:
+            records = _lo_reload_kernel_from_file(
+                path,
+                op=op,
+                backend=backend,
+                fn_name=fn_name,
+                arches=arches,
+                dtypes=dtypes,
+                phases=phases,
+                priority=priority,
+                graph_safe=graph_safe,
+                force_select=force_select,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+        return self._finish_kernel_reload(
+            snap, records, err_msg, recapture_graphs=recapture_graphs
+        )
+
+    def reload_kernel_from_cu(
+        self,
+        cu_paths: str | Path | Sequence[str | Path],
+        *,
+        op: str,
+        fn_name: str | None = None,
+        wrapper: Callable[..., Any] | None = None,
+        backend: str = "cuda",
+        extra_cuda_cflags: Sequence[str] | None = None,
+        extra_cflags: Sequence[str] | None = None,
+        extra_include_paths: Sequence[str | Path] | None = None,
+        build_dir: str | Path | None = None,
+        arches: tuple[str, ...] | None = None,
+        dtypes: tuple[str, ...] | None = None,
+        phases: tuple[str, ...] | None = None,
+        priority: int | None = None,
+        graph_safe: bool | None = None,
+        force_select: bool = True,
+        verbose: bool = False,
+        recapture_graphs: bool = True,
+    ) -> KernelReloadResult:
+        """Incrementally compile & hot-reload a standalone .cu/.cpp LightOps kernel in-process.
+
+        Isolates per-rank build directories under TP > 1, versions the extension name so Linux
+        `dlopen` loads every new build cleanly, and invalidates/recaptures CUDA Graphs.
+        """
+        snap = _lo_snapshot_kernel_registry()
+        records: list[KernelReloadRecord] | None = None
+        err_msg: str | None = None
+        try:
+            rec = _lo_reload_kernel_from_cu(
+                cu_paths,
+                op=op,
+                fn_name=fn_name,
+                wrapper=wrapper,
+                backend=backend,
+                extra_cuda_cflags=extra_cuda_cflags,
+                extra_cflags=extra_cflags,
+                extra_include_paths=extra_include_paths,
+                build_dir=build_dir,
+                rank=self.tp_rank if self.tp_size > 1 else None,
+                arches=arches,
+                dtypes=dtypes,
+                phases=phases,
+                priority=priority,
+                graph_safe=graph_safe,
+                force_select=force_select,
+                verbose=verbose,
+            )
+            records = [rec]
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+        return self._finish_kernel_reload(
+            snap, records, err_msg, recapture_graphs=recapture_graphs
+        )
+
+    def reload_kernel_fn(
+        self,
+        op: str,
+        fn: Callable[..., Any],
+        *,
+        backend: str | None = None,
+        arches: tuple[str, ...] | None = None,
+        dtypes: tuple[str, ...] | None = None,
+        phases: tuple[str, ...] | None = None,
+        priority: int | None = None,
+        graph_safe: bool | None = None,
+        source: str = "<in-memory>",
+        force_select: bool = True,
+        recapture_graphs: bool = True,
+    ) -> KernelReloadResult:
+        """Hot-reload a LightOps kernel directly from an in-memory callable (weight-resident)."""
+        snap = _lo_snapshot_kernel_registry()
+        records: list[KernelReloadRecord] | None = None
+        err_msg: str | None = None
+        try:
+            rec = _lo_reload_kernel_fn(
+                op,
+                fn,
+                backend=backend,
+                arches=arches,
+                dtypes=dtypes,
+                phases=phases,
+                priority=priority,
+                graph_safe=graph_safe,
+                source=source,
+                force_select=force_select,
+            )
+            records = [rec]
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+        return self._finish_kernel_reload(
+            snap, records, err_msg, recapture_graphs=recapture_graphs
+        )
+
+    def restore_kernel(
+        self,
+        op: str | None = None,
+        *,
+        backend: str | None = None,
+        recapture_graphs: bool = True,
+    ) -> tuple[int, ...]:
+        """Restore one (or all, when op=None) hot-reloaded LightOps kernels and recapture graphs."""
+        if op is None:
+            _lo_restore_all_kernels()
+        else:
+            _lo_restore_kernel(op, backend=backend)
+        return self.invalidate_and_recapture_graphs(recapture_graphs=recapture_graphs)
+
+    def list_hot_kernels(self) -> dict[tuple[str, str], KernelReloadRecord]:
+        """List currently active hot-reloaded LightOps kernels."""
+        return _lo_list_hot_kernels()
 
     def snapshot_states(self) -> dict[str, Any]:
         """Deep-clone runtime state buffers & allocation maps for deterministic A/B & node diff."""
