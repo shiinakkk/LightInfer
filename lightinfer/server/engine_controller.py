@@ -109,9 +109,14 @@ class EngineController:
 
     def _normalize_sampling(self, sampling: SamplingConfig) -> SamplingConfig:
         stop_ids = list(sampling.stop_token_ids)
-        if not sampling.ignore_eos and self.tokenizer.eos_token_id is not None:
-            if self.tokenizer.eos_token_id not in stop_ids:
-                stop_ids.append(self.tokenizer.eos_token_id)
+        if not sampling.ignore_eos:
+            tok_eos = getattr(self.tokenizer, "eos_token_ids", None)
+            if tok_eos is None:
+                single = getattr(self.tokenizer, "eos_token_id", None)
+                tok_eos = (single,) if single is not None else ()
+            for eid in tok_eos:
+                if eid is not None and int(eid) not in stop_ids:
+                    stop_ids.append(int(eid))
         return SamplingConfig(
             temperature=sampling.temperature,
             top_p=sampling.top_p,

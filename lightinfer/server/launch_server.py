@@ -65,7 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dummy-weights", action="store_true", help="Initialize random dummy weights")
     p.add_argument("--tiny", action="store_true", help="Use tiny 2-layer GLM dimensions for smoke testing")
     p.add_argument("--num-kda-slots", type=int, default=16, help="KDA recurrent state pool slots")
-    p.add_argument("--num-kv-pages", type=int, default=256, help="Paged KV / DSA cache pages")
+    p.add_argument("--num-kv-pages", type=int, default=1024, help="Paged KV / DSA cache pages")
+    p.add_argument("--max-graph-pages", type=int, default=512, help="Max KV pages covered by decode CUDA Graph")
     p.add_argument("--disable-cuda-graph", action="store_true", help="Disable decode CUDA Graph capture")
     p.add_argument(
         "--capture-batch-sizes",
@@ -158,7 +159,7 @@ def _init_runner_for_rank(
     device = _resolve_device(args.device, rank)
     cfg, spec = _build_config_and_spec(args)
 
-    workspace_bytes = 4 * 1024 * 1024 if args.tiny else 64 * 1024 * 1024
+    workspace_bytes = 4 * 1024 * 1024 if args.tiny else cfg.memory.workspace_bytes
     runner = ModelRunner(
         cfg,
         device=device,
@@ -194,7 +195,10 @@ def _init_runner_for_rank(
     )
 
     if device.type == "cuda" and cfg.cuda_graph.enable_decode_graph:
-        runner.capture_decode_graphs(cfg.cuda_graph.decode_capture_sizes)
+        runner.capture_decode_graphs(
+            cfg.cuda_graph.decode_capture_sizes,
+            max_pages=args.max_graph_pages,
+        )
 
     return runner, cfg
 

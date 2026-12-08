@@ -809,6 +809,8 @@ class ModelRunner:
                 "kda_cache_indices": static_kda,
                 "logits": static_logits,
                 "max_pages": max_pages,
+                "cached_req_id": None,
+                "cached_num_pages": 0,
             }
             captured.append(bs)
         return captured
@@ -816,7 +818,11 @@ class ModelRunner:
     @torch.inference_mode()
     def decode_step(self, token_id: torch.Tensor, req_id: str = "req0") -> torch.Tensor:
         assert self.weights is not None, "Call load_weights() first"
-        ids = token_id.to(self.device, dtype=torch.long).reshape(1)
+        ids = (
+            token_id.reshape(1)
+            if (token_id.device == self.device and token_id.dtype == torch.long)
+            else token_id.to(self.device, dtype=torch.long).reshape(1)
+        )
         pos = self._req_seq_len[req_id]
         new_len = pos + 1
         page_size = self.cfg.memory.page_size
@@ -829,10 +835,18 @@ class ModelRunner:
             buf["token_ids"].copy_(ids)
             buf["positions"].fill_(pos)
             buf["slot_mapping"].fill_(phys_slot)
-            if pages:
-                buf["block_table"][0, : len(pages)].copy_(
-                    torch.tensor(pages, dtype=torch.int32, device=self.device)
-                )
+            n_pages = len(pages)
+            if n_pages > 0 and (
+                buf["cached_req_id"] != req_id or buf["cached_num_pages"] != n_pages
+            ):
+                if buf["cached_req_id"] == req_id and n_pages == buf["cached_num_pages"] + 1:
+                    buf["block_table"][0, n_pages - 1].fill_(pages[-1])
+                else:
+                    buf["block_table"][0, :n_pages].copy_(
+                        torch.tensor(pages, dtype=torch.int32, device=self.device)
+                    )
+                buf["cached_req_id"] = req_id
+                buf["cached_num_pages"] = n_pages
             buf["seq_lens"].fill_(new_len)
             buf["kda_cache_indices"].fill_(kda_slot)
             self.cuda_graph.replay_decode(1)

@@ -21,6 +21,7 @@ class BatchMeta:
     accept_lens: torch.Tensor | None = None
     is_prefill: bool = True
     seq_id: int = 0
+    return_all_logits: bool = False
 
 
 @dataclass

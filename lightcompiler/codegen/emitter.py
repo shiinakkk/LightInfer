@@ -318,8 +318,13 @@ def _emit_phase_fn(
             probe_value = next_norm_var
 
         elif op == "rms_norm":
-            if node.name == "final_norm" and has_mhc:
-                lines.append(f"    {in_t} = {in_t}.sum(dim=1) if {in_t}.ndim == 3 else {in_t}")
+            if node.name == "final_norm":
+                if phase == "prefill":
+                    lines.append(
+                        f"    if not getattr(ctx.batch_meta, 'return_all_logits', False): {in_t} = {in_t}[-1:]"
+                    )
+                if has_mhc:
+                    lines.append(f"    {in_t} = {in_t}.sum(dim=1) if {in_t}.ndim == 3 else {in_t}")
             emit(
                 out_name,
                 "lightops.ops.rms_norm",

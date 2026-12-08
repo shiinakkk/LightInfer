@@ -9,13 +9,51 @@ Supports:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 
+def _collect_eos_ids(*sources: Any) -> tuple[int, ...]:
+    seen: list[int] = []
+    for src in sources:
+        if src is None:
+            continue
+        if isinstance(src, int):
+            if src not in seen:
+                seen.append(int(src))
+        elif isinstance(src, (list, tuple, set)):
+            for item in src:
+                if isinstance(item, int) and int(item) not in seen:
+                    seen.append(int(item))
+    return tuple(seen)
+
+
+def _read_config_eos_ids(model_path: str | Path) -> tuple[int, ...]:
+    root = Path(model_path)
+    if not root.is_dir():
+        return ()
+    sources: list[Any] = []
+    for fname in ("generation_config.json", "config.json"):
+        fpath = root / fname
+        if not fpath.is_file():
+            continue
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            sources.append(data.get("eos_token_id"))
+            text_cfg = data.get("text_config")
+            if isinstance(text_cfg, dict):
+                sources.append(text_cfg.get("eos_token_id"))
+    return _collect_eos_ids(*sources)
+
+
 class TokenizerLike(Protocol):
     eos_token_id: int | None
+    eos_token_ids: tuple[int, ...]
     vocab_size: int
 
     def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]: ...
@@ -31,6 +69,9 @@ class DummyTokenizer:
     def __init__(self, vocab_size: int = 256, eos_token_id: int = 2) -> None:
         self.vocab_size = max(16, int(vocab_size))
         self.eos_token_id: int | None = eos_token_id if eos_token_id < self.vocab_size else None
+        self.eos_token_ids: tuple[int, ...] = (
+            (self.eos_token_id,) if self.eos_token_id is not None else ()
+        )
         self._bos_id = 1
 
     def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
@@ -70,12 +111,15 @@ class DummyTokenizer:
 class HFTokenizerWrapper:
     """Thin adapter around `transformers.AutoTokenizer` with consistent chat-template handling."""
 
-    def __init__(self, hf_tok: Any) -> None:
+    def __init__(self, hf_tok: Any, *, extra_eos_token_ids: tuple[int, ...] = ()) -> None:
         self._tok = hf_tok
-        self.eos_token_id: int | None = getattr(hf_tok, "eos_token_id", None)
-        if isinstance(self.eos_token_id, list):
-            self.eos_token_id = int(self.eos_token_id[0]) if self.eos_token_id else None
-        self.vocab_size: int = int(getattr(hf_tok, "vocab_size", len(hf_tok)))
+        self.eos_token_ids: tuple[int, ...] = _collect_eos_ids(
+            getattr(hf_tok, "eos_token_id", None),
+            extra_eos_token_ids,
+        )
+        self.eos_token_id: int | None = self.eos_token_ids[0] if self.eos_token_ids else None
+        vocab = getattr(hf_tok, "vocab_size", None)
+        self.vocab_size: int = int(vocab if vocab is not None else len(hf_tok))
 
     def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
         return [int(i) for i in self._tok.encode(text, add_special_tokens=add_special_tokens)]
@@ -119,7 +163,7 @@ def load_tokenizer(
     from transformers import AutoTokenizer
 
     hf_tok = AutoTokenizer.from_pretrained(path_str, trust_remote_code=trust_remote_code)
-    return HFTokenizerWrapper(hf_tok)
+    return HFTokenizerWrapper(hf_tok, extra_eos_token_ids=_read_config_eos_ids(path_str))
 
 
 @dataclass

@@ -388,3 +388,36 @@ def test_launch_server_cli_parser_and_config_builder() -> None:
     assert cfg.fusion.disable_fusions == ["dual_stream_branches"]
     assert spec.model_type == "glm5_next"
     assert spec.num_layers == 2
+
+
+def test_multi_eos_config_and_ignore_eos(tmp_path: Path) -> None:
+    from lightinfer.server.tokenizer import HFTokenizerWrapper, _read_config_eos_ids
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"eos_token_id": [154820, 154827, 154829]}), encoding="utf-8"
+    )
+    assert _read_config_eos_ids(tmp_path) == (154820, 154827, 154829)
+
+    class _FakeHFTok:
+        eos_token_id = 154820
+        vocab_size = 154880
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [1, 2]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ""
+
+    tok = HFTokenizerWrapper(_FakeHFTok(), extra_eos_token_ids=_read_config_eos_ids(tmp_path))
+    assert tok.eos_token_id == 154820
+    assert tok.eos_token_ids == (154820, 154827, 154829)
+
+    runner = _tiny_glm_runner()
+    ctrl = EngineController(ReplicaDriver(runner), tok)
+    norm_default = ctrl._normalize_sampling(SamplingConfig(temperature=0.0, max_new_tokens=16))
+    assert norm_default.stop_token_ids == (154820, 154827, 154829)
+
+    norm_ignored = ctrl._normalize_sampling(
+        SamplingConfig(temperature=0.0, max_new_tokens=16, ignore_eos=True)
+    )
+    assert norm_ignored.stop_token_ids == ()

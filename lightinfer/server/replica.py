@@ -221,6 +221,10 @@ def _execute_admin_on_runner(runner: ModelRunner, cmd: AdminCommand) -> AdminRes
         return AdminResult(cmd_id=cmd.cmd_id, ok=False, error=f"{type(exc).__name__}: {exc}")
 
 
+_TP_CMD_DECODE = 1
+_TP_CMD_CONTROL = 2
+
+
 class ReplicaDriver:
     """Single-replica step driver owning one ModelRunner (rank 0 leader when TP > 1)."""
 
@@ -249,18 +253,41 @@ class ReplicaDriver:
         self._active: _ActiveRequest | None = None
         self._shutdown = False
 
+        # Pre-allocated 16-byte GPU tensor for zero-pickle decode TP broadcast
+        self._tp_cmd_buf = torch.zeros((2,), dtype=torch.int64, device=runner.device)
+        self._tp_cmd_host = torch.zeros(
+            (2,),
+            dtype=torch.int64,
+            pin_memory=(runner.device.type == "cuda" and torch.cuda.is_available()),
+        )
+
         # Observable counters for diagnostics & tests
         self.prefill_steps: int = 0
         self.decode_steps: int = 0
         self.completed_requests: int = 0
         self.aborted_requests: int = 0
 
+    def _broadcast_tp_decode(self, token_id: int) -> torch.Tensor:
+        """Zero-pickle fast-path TP broadcast for a single decode token; returns [1] int64 tensor."""
+        self._tp_cmd_host[0] = _TP_CMD_DECODE
+        self._tp_cmd_host[1] = token_id
+        self._tp_cmd_buf.copy_(self._tp_cmd_host, non_blocking=(self.runner.device.type == "cuda"))
+        if self.runner.tp_size > 1 and self.runner.ctx.tp_group is not None:
+            import torch.distributed as dist
+
+            dist.broadcast(self._tp_cmd_buf, src=0, group=self.runner.ctx.tp_group)
+        return self._tp_cmd_buf[1:2]
+
     def _broadcast_tp_command(self, msg: dict[str, Any]) -> None:
-        """Broadcast a lockstep command from TP rank 0 to peer ranks (no-op for TP=1)."""
+        """Broadcast a non-hot-path control command (prefill / release / admin / shutdown) to TP peers."""
         if self.runner.tp_size <= 1 or self.runner.ctx.tp_group is None:
             return
         import torch.distributed as dist
 
+        self._tp_cmd_host[0] = _TP_CMD_CONTROL
+        self._tp_cmd_host[1] = 0
+        self._tp_cmd_buf.copy_(self._tp_cmd_host, non_blocking=(self.runner.device.type == "cuda"))
+        dist.broadcast(self._tp_cmd_buf, src=0, group=self.runner.ctx.tp_group)
         obj_list = [msg]
         dist.broadcast_object_list(obj_list, src=0, group=self.runner.ctx.tp_group)
 
@@ -445,6 +472,9 @@ class ReplicaDriver:
                 self.prefill_steps += 1
                 first_tok = _sample_next_token(logits[-1], req.sampling)
             except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
                 try:
                     self._broadcast_tp_command({"op": "release", "req_id": req.req_id})
                     self.runner.release_req(req.req_id)
@@ -480,12 +510,9 @@ class ReplicaDriver:
                 self._active = new_active
             return True
 
-        # 4. Single Decode Step on the active request
+        # 4. Single Decode Step on the active request (zero-pickle 16-byte GPU broadcast)
         try:
-            self._broadcast_tp_command(
-                {"op": "decode", "req_id": active.req.req_id, "token_id": active.last_token}
-            )
-            tok_t = torch.tensor([active.last_token], dtype=torch.long, device=self.runner.device)
+            tok_t = self._broadcast_tp_decode(active.last_token)
             logits = self.runner.decode_step(tok_t, req_id=active.req.req_id)
             self.decode_steps += 1
             next_tok = _sample_next_token(logits[-1], active.req.sampling)
@@ -515,11 +542,27 @@ class ReplicaDriver:
 
 
 def run_tp_follower_loop(runner: ModelRunner) -> None:
-    """Lockstep execution loop for non-zero TP ranks (`tp_rank > 0`)."""
+    """Lockstep execution loop for non-zero TP ranks (`tp_rank > 0`).
+
+    Uses a 16-byte int64 tensor broadcast on the decode hot path (zero pickle overhead),
+    falling back to `broadcast_object_list` only for rare control messages.
+    """
     import torch.distributed as dist
 
     assert runner.ctx.tp_group is not None, "TP follower requires an initialized tp_group"
+    cmd_buf = torch.zeros((2,), dtype=torch.int64, device=runner.device)
+    active_req_id: str = "req0"
+
     while True:
+        dist.broadcast(cmd_buf, src=0, group=runner.ctx.tp_group)
+        cmd_code = int(cmd_buf[0].item())
+        if cmd_code == _TP_CMD_DECODE:
+            try:
+                runner.decode_step(cmd_buf[1:2], req_id=active_req_id)
+            except Exception as exc:
+                print(f"[TP rank {runner.tp_rank}] decode_step error: {exc}", flush=True)
+            continue
+
         obj_list: list[Any] = [None]
         dist.broadcast_object_list(obj_list, src=0, group=runner.ctx.tp_group)
         msg = obj_list[0]
@@ -529,13 +572,17 @@ def run_tp_follower_loop(runner: ModelRunner) -> None:
         if op == "shutdown":
             break
         if op == "prefill":
-            p_tensor = torch.tensor(msg["prompt_ids"], dtype=torch.long, device=runner.device)
-            runner.prefill(p_tensor, req_id=msg["req_id"])
-        elif op == "decode":
-            tok_t = torch.tensor([int(msg["token_id"])], dtype=torch.long, device=runner.device)
-            runner.decode_step(tok_t, req_id=msg["req_id"])
+            active_req_id = str(msg["req_id"])
+            try:
+                p_tensor = torch.tensor(msg["prompt_ids"], dtype=torch.long, device=runner.device)
+                runner.prefill(p_tensor, req_id=active_req_id)
+            except Exception as exc:
+                print(f"[TP rank {runner.tp_rank}] prefill error: {exc}", flush=True)
         elif op == "release":
-            runner.release_req(msg["req_id"])
+            try:
+                runner.release_req(msg["req_id"])
+            except Exception:
+                pass
         elif op == "admin":
             cmd = AdminCommand(
                 cmd_id=str(msg.get("cmd_id", uuid.uuid4().hex)),
