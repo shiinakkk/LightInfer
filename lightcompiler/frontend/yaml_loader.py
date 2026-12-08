@@ -14,7 +14,7 @@ import yaml
 
 from lightcompiler.composites import dense_swiglu_block, dsa_block, gqa_block, kda_block, moe_block
 from lightcompiler.ir import MacroGraph, SymbolicTensor
-from lightinfer.config import EngineConfig
+from lightcompiler.config import CompileConfig
 from lightcompiler.frontend.spec import ModelSpec, StateSpec, WeightSpec
 
 
@@ -46,7 +46,7 @@ def _proj(key: str, shape: tuple[int, ...], quant: str, role: str = "replicated"
 
 def load_model_spec_from_yaml(
     source: str | Path | dict[str, Any],
-    cfg: EngineConfig | None = None,
+    cfg: CompileConfig | None = None,
 ) -> ModelSpec:
     """Parse a declarative YAML/JSON file (or dict) into a verifiable, compilable `ModelSpec`."""
     if isinstance(source, dict):
@@ -320,7 +320,7 @@ def load_model_spec_from_yaml(
             )
         )
 
-    def _build_graph(_cfg: EngineConfig) -> MacroGraph:
+    def _build_graph(_cfg: CompileConfig) -> MacroGraph:
         g = MacroGraph(model_type=model_type, hidden_size=hidden_size, vocab_size=vocab_size)
         tokens = g.add_input("input_ids", ("T",), "int64")
         with g.scope("embedding"):

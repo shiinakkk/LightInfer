@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import lightops
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import IRNode, MacroGraph
 from lightcompiler.passes.manager import PassManager, register_rule
 from lightcompiler.passes.pipeline import PHASE_PIPELINE_STAGES
-from lightinfer.config import EngineConfig
 
 # Lightweight structural IR ops that do not map to GPU kernels when an optimization is disabled
 _STRUCTURAL_OPS = frozenset({"concat_last"})
@@ -48,7 +48,7 @@ def _resolve_target_lightop(node: IRNode, phase: str) -> str:
     required=True,
     description="Resolve phase-polymorphic & quantized semantic ops onto registered LightOps ISA ops",
 )
-def apply_isa_lowering(graph: MacroGraph, cfg: EngineConfig, phase: str) -> MacroGraph:
+def apply_isa_lowering(graph: MacroGraph, cfg: CompileConfig, phase: str) -> MacroGraph:
     del cfg
     isa = lightops.ops.list_isa()
     lowered = MacroGraph(
@@ -80,7 +80,7 @@ def apply_isa_lowering(graph: MacroGraph, cfg: EngineConfig, phase: str) -> Macr
 
 def lower_graph_for_phase(
     graph: MacroGraph,
-    cfg: EngineConfig,
+    cfg: CompileConfig,
     phase: str,
     *,
     pass_manager: PassManager | None = None,

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from lightinfer.config import EngineConfig
+from lightcompiler.config import CompileConfig
 
 WeightRole = Literal[
     "replicated",
@@ -59,10 +59,10 @@ class ModelSpec:
     weights: list[WeightSpec] = field(default_factory=list)
     states: list[StateSpec] = field(default_factory=list)
     # Builder callback emitting the MacroGraph for compiler lowering & codegen
-    build_graph: Callable[[EngineConfig], object] | None = None
+    build_graph: Callable[[CompileConfig], object] | None = None
 
 
-_SPEC_REGISTRY: dict[str, Callable[[EngineConfig], ModelSpec]] = {}
+_SPEC_REGISTRY: dict[str, Callable[[CompileConfig], ModelSpec]] = {}
 _MODELS_DISCOVERED: bool = False
 
 
@@ -87,15 +87,15 @@ def discover_builtin_models(*, force: bool = False) -> None:
 
 def register_model_spec(
     model_type: str,
-) -> Callable[[Callable[[EngineConfig], ModelSpec]], Callable[[EngineConfig], ModelSpec]]:
-    def decorator(fn: Callable[[EngineConfig], ModelSpec]) -> Callable[[EngineConfig], ModelSpec]:
+) -> Callable[[Callable[[CompileConfig], ModelSpec]], Callable[[CompileConfig], ModelSpec]]:
+    def decorator(fn: Callable[[CompileConfig], ModelSpec]) -> Callable[[CompileConfig], ModelSpec]:
         _SPEC_REGISTRY[model_type] = fn
         return fn
 
     return decorator
 
 
-def build_model_spec(cfg: EngineConfig) -> ModelSpec:
+def build_model_spec(cfg: CompileConfig) -> ModelSpec:
     model_type = cfg.model.model_type
     if model_type not in _SPEC_REGISTRY:
         discover_builtin_models()

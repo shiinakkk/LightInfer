@@ -10,10 +10,10 @@ fork onto `ctx.aux_stream`, and marks the join node to synchronize back onto the
 
 from __future__ import annotations
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import IRNode, MacroGraph
 from lightcompiler.passes.common import is_node_protected, is_rule_enabled
 from lightcompiler.passes.manager import register_rule
-from lightinfer.config import EngineConfig
 
 RULE_NAME = "dual_stream_branches"
 
@@ -26,7 +26,7 @@ RULE_NAME = "dual_stream_branches"
     after=("symm_output_fusion",),
     description="Overlap data-independent sibling branches on ctx.aux_stream (CUDA Graph safe)",
 )
-def apply_branch_stream_pass(graph: MacroGraph, cfg: EngineConfig, phase: str) -> MacroGraph:
+def apply_branch_stream_pass(graph: MacroGraph, cfg: CompileConfig, phase: str) -> MacroGraph:
     if phase == "prefill" or not is_rule_enabled(RULE_NAME, cfg):
         return graph
 
@@ -48,7 +48,7 @@ def apply_branch_stream_pass(graph: MacroGraph, cfg: EngineConfig, phase: str) -
     return out
 
 
-def _annotate_section_dual_stream(section: list[IRNode], cfg: EngineConfig) -> None:
+def _annotate_section_dual_stream(section: list[IRNode], cfg: CompileConfig) -> None:
     shared_nodes = [
         n
         for n in section

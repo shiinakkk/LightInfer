@@ -16,7 +16,7 @@ from pathlib import Path
 
 from lightcompiler.ir import MacroGraph
 from lightcompiler.passes.core.parallelism import resolve_weight_shard
-from lightinfer.config import EngineConfig
+from lightcompiler.config import CompileConfig
 from lightcompiler.frontend import ModelSpec
 
 
@@ -31,7 +31,7 @@ class VerificationReport:
 
 def verify_model_spec(
     spec: ModelSpec,
-    cfg: EngineConfig,
+    cfg: CompileConfig,
     *,
     checkpoint_weight_keys: set[str] | None = None,
     index_json_path: str | Path | None = None,

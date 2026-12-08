@@ -22,10 +22,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import MacroGraph
 from lightcompiler.passes.common import is_rule_enabled
 from lightcompiler.passes.pipeline import ALL_STAGES, CORE_PASS_MODULES, StageName
-from lightinfer.config import EngineConfig
 
 RuleStatus = Literal["applied", "noop", "disabled", "skipped_phase"]
 RuleFn = Callable[..., MacroGraph]
@@ -272,7 +272,7 @@ class PassManager:
         self,
         stages: tuple[StageName, ...],
         graph: MacroGraph,
-        cfg: EngineConfig,
+        cfg: CompileConfig,
         phase: str,
     ) -> MacroGraph:
         """Execute an ordered tuple of pipeline stages end-to-end."""
@@ -285,7 +285,7 @@ class PassManager:
         self,
         stage: StageName,
         graph: MacroGraph,
-        cfg: EngineConfig,
+        cfg: CompileConfig,
         phase: str,
     ) -> MacroGraph:
         """Run all registered `@register_rule` passes for `stage`."""

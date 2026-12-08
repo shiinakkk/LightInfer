@@ -32,11 +32,12 @@ from lightinfer.server import (
     SubmitRequest,
 )
 from lightinfer.server.launch_server import _build_config_and_spec, build_parser
+from models.glm5_next import GLM5NextConfig
 
 
 def _tiny_glm_runner(*, tp_size: int = 1) -> ModelRunner:
     cfg = EngineConfig(
-        model=ModelConfig(
+        model=GLM5NextConfig(
             model_type="glm5_next",
             num_hidden_layers=2,
             hidden_size=128,
@@ -150,6 +151,7 @@ def test_replica_single_step_max_new_tokens_1_zero_decode_and_cancel(
 def test_http_server_rejects_when_tp_ranks_not_ready() -> None:
     async def _run() -> None:
         cfg = EngineConfig(
+            model=GLM5NextConfig(),
             parallel=ParallelConfig(tp_size=4),
             cuda_graph=CudaGraphConfig(enable_decode_graph=False),
             spec=SpecConfig(enabled=False),

@@ -5,12 +5,12 @@ from __future__ import annotations
 import fnmatch
 from collections import Counter
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import IRNode, MacroGraph
-from lightinfer.config import EngineConfig
 
 
-def is_rule_enabled(rule_name: str, cfg: EngineConfig) -> bool:
-    """Return True if a compiler optimization rule is enabled by EngineConfig.fusion."""
+def is_rule_enabled(rule_name: str, cfg: CompileConfig) -> bool:
+    """Return True if a compiler optimization rule is enabled by CompileConfig.fusion."""
     fcfg = cfg.fusion
     if "*" in fcfg.disable_fusions or rule_name in fcfg.disable_fusions:
         return False
@@ -19,7 +19,7 @@ def is_rule_enabled(rule_name: str, cfg: EngineConfig) -> bool:
     return True
 
 
-def is_node_protected(node: IRNode, cfg: EngineConfig) -> bool:
+def is_node_protected(node: IRNode, cfg: CompileConfig) -> bool:
     """Return True if a node is protected from rewriting by no_fuse attr or glob."""
     if node.attrs.get("no_fuse", False):
         return True

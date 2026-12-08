@@ -3,6 +3,15 @@
 from lightcompiler.analysis import VerificationReport, plan_workspace_bytes, verify_model_spec
 from lightcompiler.codegen import CompiledModelArtifact, generate_code
 from lightcompiler.compile import compile_model_spec
+from lightcompiler.config import (
+    CompileConfig,
+    ForceFuseSpec,
+    FusionConfig,
+    ModelConfig,
+    ParallelConfig,
+    get_model_config_cls,
+    register_model_config,
+)
 from lightcompiler.frontend import (
     ModelSpec,
     StateSpec,
@@ -37,12 +46,17 @@ from lightcompiler.passes import (
 from lightcompiler.passes.core import lower_graph_for_phase, resolve_weight_shard
 
 __all__ = [
+    "CompileConfig",
     "CompiledModelArtifact",
+    "ForceFuseSpec",
+    "FusionConfig",
     "IRNode",
     "MacroGraph",
+    "ModelConfig",
     "OpOverride",
     "PHASE_PIPELINE_STAGES",
     "PRE_PHASE_STAGES",
+    "ParallelConfig",
     "PassExecutionLog",
     "PassManager",
     "PassRecord",
@@ -52,12 +66,14 @@ __all__ = [
     "clear_overrides",
     "compile_model_spec",
     "generate_code",
+    "get_model_config_cls",
     "get_override",
     "list_overrides",
     "list_registered_rules",
     "lower_graph_for_phase",
     "override",
     "plan_workspace_bytes",
+    "register_model_config",
     "register_rule",
     "resolve_weight_shard",
     "topological_sort_rules",

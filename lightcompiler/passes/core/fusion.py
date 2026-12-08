@@ -15,10 +15,10 @@ from collections import Counter
 
 import lightops
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import IRNode, MacroGraph
 from lightcompiler.passes.common import count_tensor_uses, is_node_protected, is_rule_enabled
 from lightcompiler.passes.manager import register_rule
-from lightinfer.config import EngineConfig
 
 
 def _is_contiguous_chain_safe(
@@ -162,7 +162,7 @@ def _merge_nodes(
     )
 
 
-def _absorb_moe_shared_residual(nodes: list[IRNode], cfg: EngineConfig) -> list[IRNode]:
+def _absorb_moe_shared_residual(nodes: list[IRNode], cfg: CompileConfig) -> list[IRNode]:
     """Fuse `(moe_masked_combine | moe_fp8_w2_combine | moe_contiguous_unpermute) + residual_add`
     by passing `shared_out` directly into the combine op (`moe_combine_shared_residual`)."""
     if not is_rule_enabled("moe_combine_shared_residual", cfg):
@@ -220,7 +220,7 @@ def _absorb_moe_shared_residual(nodes: list[IRNode], cfg: EngineConfig) -> list[
     required=True,
     description="Data-driven longest-match-first LightOps FusionRule matching + shared-residual absorption",
 )
-def apply_fusion_pass(graph: MacroGraph, cfg: EngineConfig, phase: str) -> MacroGraph:
+def apply_fusion_pass(graph: MacroGraph, cfg: CompileConfig, phase: str) -> MacroGraph:
     fcfg = cfg.fusion
     isa = lightops.ops.list_isa()
     nodes = list(graph.nodes)

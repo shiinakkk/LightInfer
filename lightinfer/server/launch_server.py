@@ -94,7 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
 def _build_config_and_spec(args: argparse.Namespace) -> tuple[EngineConfig, ModelSpec]:
     capture_sizes = tuple(int(x.strip()) for x in args.capture_batch_sizes.split(",") if x.strip())
     if args.tiny:
-        model_cfg = ModelConfig(
+        from models.glm5_next import GLM5NextConfig
+
+        model_cfg: ModelConfig = GLM5NextConfig(
             model_type="glm5_next",
             num_hidden_layers=2,
             hidden_size=128,
@@ -117,8 +119,12 @@ def _build_config_and_spec(args: argparse.Namespace) -> tuple[EngineConfig, Mode
         )
     elif args.model_path and (Path(args.model_path) / "config.json").exists():
         model_cfg = ModelConfig.from_hf_config(args.model_path)
-    else:
+    elif args.spec_yaml:
         model_cfg = ModelConfig()
+    else:
+        from models.glm5_next import GLM5NextConfig
+
+        model_cfg = GLM5NextConfig()
 
     cfg = EngineConfig(
         model=model_cfg,

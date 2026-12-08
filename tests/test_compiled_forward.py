@@ -10,11 +10,12 @@ import torch
 
 from lightinfer.config import EngineConfig, ModelConfig, ParallelConfig
 from lightinfer.runtime.model_runner import ModelRunner
+from models.glm5_next import GLM5NextConfig
 
 
 def _tiny_glm_config() -> EngineConfig:
     return EngineConfig(
-        model=ModelConfig(
+        model=GLM5NextConfig(
             model_type="glm5_next",
             num_hidden_layers=6,
             hidden_size=128,
@@ -117,8 +118,7 @@ def test_compact_forward_loops_over_custom_mixer_layers() -> None:
     with graph.scope("output"):
         graph.outputs = (graph.linear(x, "head", out_dim=2, name="head"),)
 
-    model = ModelConfig(model_type="tiny_mixer", num_hidden_layers=3, hidden_size=2, vocab_size=2,
-                        dsa_layer_indices=())
+    model = ModelConfig(model_type="tiny_mixer", num_hidden_layers=3, hidden_size=2, vocab_size=2)
     cfg = EngineConfig(model=model, parallel=ParallelConfig(tp_size=1))
     spec = ModelSpec(
         graph.model_type, 3, 2, 2, build_graph=lambda _: graph,

@@ -11,15 +11,15 @@ Handles two general patterns across any architecture (KDA, GQA, Dense SwiGLU, Sh
 
 from __future__ import annotations
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import IRNode, MacroGraph
 from lightcompiler.passes.common import count_tensor_uses, is_node_protected, is_rule_enabled
 from lightcompiler.passes.manager import register_rule
-from lightinfer.config import EngineConfig
 
 RULE_NAME = "horizontal_gemm_fusion"
 
 
-def _can_group(a: IRNode, b: IRNode, cfg: EngineConfig) -> bool:
+def _can_group(a: IRNode, b: IRNode, cfg: CompileConfig) -> bool:
     if a.semantic_op != "linear" or b.semantic_op != "linear":
         return False
     if is_node_protected(a, cfg) or is_node_protected(b, cfg):
@@ -43,7 +43,7 @@ def _can_group(a: IRNode, b: IRNode, cfg: EngineConfig) -> bool:
     priority=80,
     description="Merge sibling same-input Linear projections (qkvfgb, qkv, w13)",
 )
-def apply_horizontal_gemm_fusion(graph: MacroGraph, cfg: EngineConfig) -> MacroGraph:
+def apply_horizontal_gemm_fusion(graph: MacroGraph, cfg: CompileConfig) -> MacroGraph:
     if not is_rule_enabled(RULE_NAME, cfg):
         return graph
 

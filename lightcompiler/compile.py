@@ -5,18 +5,19 @@ from lightcompiler.codegen import CompiledModelArtifact, generate_code
 from lightcompiler.ir import MacroGraph
 from lightcompiler.passes import PRE_PHASE_STAGES, PassManager
 from lightcompiler.passes.core import lower_graph_for_phase
+from lightcompiler.config import CompileConfig
 from lightcompiler.frontend import ModelSpec
-from lightinfer.config import EngineConfig
 
 
 def compile_model_spec(
     spec: ModelSpec,
-    cfg: EngineConfig,
+    cfg: CompileConfig,
     *,
     checkpoint_weight_keys: set[str] | None = None,
     emit_probes: bool = False,
     unroll_layers: bool = False,
     verify_ssa: bool = True,
+    runtime_import: str = "from lightinfer.runtime import execution as _rt",
 ) -> CompiledModelArtifact:
     """Run the full white-box compiler pipeline via PassManager (auto-discovered rules + SSA check)."""
     report = verify_model_spec(spec, cfg, checkpoint_weight_keys=checkpoint_weight_keys)
@@ -47,4 +48,5 @@ def compile_model_spec(
         emit_probes=emit_probes,
         unroll_layers=unroll_layers,
         pass_log=pm.log,
+        runtime_import=runtime_import,
     )

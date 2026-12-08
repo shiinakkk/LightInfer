@@ -8,12 +8,12 @@ and node roles (zero model-name hardcoding).
 
 from __future__ import annotations
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import IRNode, MacroGraph, SymbolicTensor
 from lightcompiler.passes.manager import register_rule
-from lightinfer.config import EngineConfig
 
 
-def resolve_weight_shard(role: str, cfg: EngineConfig) -> str:
+def resolve_weight_shard(role: str, cfg: CompileConfig) -> str:
     """Derive concrete sharding policy ('col' | 'row' | 'expert' | 'replicated') from ParallelConfig."""
     tp = cfg.parallel.tp_size
     ep = cfg.parallel.ep_size
@@ -35,7 +35,7 @@ def _expand_moe_routed(
     out_graph: MacroGraph,
     node: IRNode,
     *,
-    cfg: EngineConfig,
+    cfg: CompileConfig,
     phase: str,
     origin: dict[str, object],
 ) -> SymbolicTensor:
@@ -277,7 +277,7 @@ def _expand_moe_routed(
     required=True,
     description="Expand MoE routed experts and insert TP/EP collectives from ParallelConfig + role",
 )
-def apply_parallelism_pass(graph: MacroGraph, cfg: EngineConfig, phase: str) -> MacroGraph:
+def apply_parallelism_pass(graph: MacroGraph, cfg: CompileConfig, phase: str) -> MacroGraph:
     """Expand MoE blocks and insert TP / EP collectives strictly from ParallelConfig + role."""
     tp = cfg.parallel.tp_size
     ep = cfg.parallel.ep_size

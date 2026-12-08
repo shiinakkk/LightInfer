@@ -5,10 +5,10 @@ Rule name: "symm_output_fusion" (disable via FusionConfig(disable_fusions=["symm
 
 from __future__ import annotations
 
+from lightcompiler.config import CompileConfig
 from lightcompiler.ir import MacroGraph
 from lightcompiler.passes.common import is_node_protected, is_rule_enabled
 from lightcompiler.passes.manager import register_rule
-from lightinfer.config import EngineConfig
 
 RULE_NAME = "symm_output_fusion"
 
@@ -30,7 +30,7 @@ _SYMM_OUT_CAPABLE_OPS = frozenset(
     priority=60,
     description="Direct pre-tp_allreduce GEMM/combine outputs into ctx.symm_buf",
 )
-def apply_symm_output_pass(graph: MacroGraph, cfg: EngineConfig) -> MacroGraph:
+def apply_symm_output_pass(graph: MacroGraph, cfg: CompileConfig) -> MacroGraph:
     if not is_rule_enabled(RULE_NAME, cfg) or cfg.parallel.tp_size <= 1:
         return graph
 

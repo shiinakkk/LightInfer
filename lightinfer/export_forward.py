@@ -6,16 +6,19 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 
-from lightcompiler import compile_model_spec
+from lightcompiler import compile_model_spec, get_model_config_cls
 from lightcompiler.frontend import build_model_spec, load_model_spec_from_yaml
-from lightinfer.config import EngineConfig, FusionConfig, ParallelConfig
+from lightinfer.config import EngineConfig, FusionConfig, ModelConfig, ParallelConfig
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
-        "--spec", type=Path, help="YAML model spec (defaults to the built-in model)"
+        "--spec", type=Path, help="YAML model spec (defaults to --model-type built-in spec)"
+    )
+    parser.add_argument(
+        "--model-type", type=str, default="glm5_next", help="Registered model_type when --spec is omitted"
     )
     parser.add_argument("--tp", type=int, default=ParallelConfig().tp_size)
     parser.add_argument("--unroll-layers", action="store_true", help="print each layer separately")
@@ -30,7 +33,9 @@ def main() -> int:
     parser.add_argument("--explain", action="store_true", help="print PassManager execution plan")
     args = parser.parse_args()
 
+    model_cfg = ModelConfig() if args.spec else get_model_config_cls(args.model_type)()
     cfg = EngineConfig(
+        model=model_cfg,
         parallel=ParallelConfig(tp_size=args.tp),
         fusion=FusionConfig(disable_fusions=list(args.disable_fusion)),
     )

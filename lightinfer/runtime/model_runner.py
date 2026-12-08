@@ -169,7 +169,13 @@ class ModelRunner:
                 return int(st.meta["rope_dim"])
             if "head_dim" in st.meta:
                 return int(st.meta["head_dim"])
-        return self.cfg.model.index_head_dim
+        return int(
+            getattr(
+                self.cfg.model,
+                "index_head_dim",
+                max(2, self.spec.hidden_size // max(1, self.cfg.model.num_attention_heads)),
+            )
+        )
 
     # ------------------------------------------------------------------
     # Hot-Reload & Multi-Slot Management (Weight-Resident)
@@ -626,8 +632,8 @@ class ModelRunner:
                     num_kda_layers=len(st.layer_indices),
                     num_slots=num_kda_slots,
                     num_heads_per_rank=heads_per_rank,
-                    head_dim=int(meta.get("head_dim", m.kda_head_dim)),
-                    short_conv_k=int(meta.get("short_conv_k", m.short_conv_kernel_size)),
+                    head_dim=int(meta.get("head_dim", getattr(m, "kda_head_dim", 128))),
+                    short_conv_k=int(meta.get("short_conv_k", getattr(m, "short_conv_kernel_size", 4))),
                     layer_indices=st.layer_indices,
                     device=self.device,
                     allocate_tensors=True,
@@ -637,9 +643,9 @@ class ModelRunner:
                     num_dsa_layers=len(st.layer_indices),
                     num_pages=pages_count,
                     page_size=self.cfg.memory.page_size,
-                    kv_lora_rank=int(meta.get("kv_lora_rank", m.kv_lora_rank)),
-                    qk_rope_head_dim=int(meta.get("qk_rope_head_dim", m.qk_rope_head_dim)),
-                    index_head_dim=int(meta.get("index_head_dim", m.index_head_dim)),
+                    kv_lora_rank=int(meta.get("kv_lora_rank", getattr(m, "kv_lora_rank", 512))),
+                    qk_rope_head_dim=int(meta.get("qk_rope_head_dim", getattr(m, "qk_rope_head_dim", 0))),
+                    index_head_dim=int(meta.get("index_head_dim", getattr(m, "index_head_dim", 128))),
                     kv_dtype=kv_dtype,
                     indexer_dtype=torch.bfloat16,
                     layer_indices=st.layer_indices,

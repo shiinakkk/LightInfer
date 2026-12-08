@@ -20,10 +20,11 @@ from lightinfer.memory import DSAKVStateManager, KDAStateManager, RadixCache
 from lightinfer.runtime.request import Request, RequestStatus, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
 from lightcompiler.frontend import build_model_spec, load_model_spec_from_yaml
+from models.glm5_next import GLM5NextConfig
 
 
 def test_glm5_next_spec_0gpu_static_verification() -> None:
-    cfg = EngineConfig()
+    cfg = EngineConfig(model=GLM5NextConfig())
     spec = build_model_spec(cfg)
     assert spec.num_layers == 45
     assert len(spec.states) == 2
@@ -46,7 +47,7 @@ def test_glm5_next_spec_0gpu_static_verification() -> None:
 
 
 def test_compiler_two_level_lowering_and_codegen(tmp_path: Path) -> None:
-    cfg = EngineConfig()
+    cfg = EngineConfig(model=GLM5NextConfig())
     spec = build_model_spec(cfg)
     artifact = compile_model_spec(spec, cfg, emit_probes=True, unroll_layers=True)
 
@@ -148,6 +149,7 @@ def test_ipc_and_engine_bootstrap(tmp_path: Path) -> None:
     assert decode_message(encode_message(tok)) == tok
 
     cfg = EngineConfig(
+        model=GLM5NextConfig(),
         memory=MemoryConfig(page_size=64, kda_checkpoint_chunk_size=128),
         dump_generated_dir=str(tmp_path),
     )
@@ -161,7 +163,7 @@ def test_ipc_and_engine_bootstrap(tmp_path: Path) -> None:
 
 def test_parallelism_pass_switches_tp_to_dep_and_fuses_mega_moe() -> None:
     # Same GLM-5.3-Flash spec, zero spec changes -> switch from TP=4 to DEP4 (DP=4, EP=4)
-    dep_cfg = EngineConfig(parallel=ParallelConfig(tp_size=1, dp_size=4, ep_size=4))
+    dep_cfg = EngineConfig(model=GLM5NextConfig(), parallel=ParallelConfig(tp_size=1, dp_size=4, ep_size=4))
     spec = build_model_spec(dep_cfg)
     artifact = compile_model_spec(spec, dep_cfg)
 
@@ -181,6 +183,7 @@ def test_parallelism_pass_switches_tp_to_dep_and_fuses_mega_moe() -> None:
 def test_manual_fusion_controls_disable_no_fuse_and_force() -> None:
     # 1. Blacklist mega_fp8_moe_ep under DEP4 -> falls back to unfused 5-op EP chain
     cfg_dis = EngineConfig(
+        model=GLM5NextConfig(),
         parallel=ParallelConfig(tp_size=1, dp_size=4, ep_size=4),
         fusion=FusionConfig(disable_fusions=["mega_fp8_moe_ep"]),
     )
@@ -190,7 +193,7 @@ def test_manual_fusion_controls_disable_no_fuse_and_force() -> None:
     assert {"ep_dispatch", "fp8_grouped_gemm_masked", "ep_combine"}.issubset(dec_ops)
 
     # 2. Wildcard no_fuse_nodes=["l0_*"] protects Layer 0 from mhc4_pre+rms_norm fusion while Layer 1 still fuses
-    cfg_pin = EngineConfig(fusion=FusionConfig(no_fuse_nodes=["l0_*"]))
+    cfg_pin = EngineConfig(model=GLM5NextConfig(), fusion=FusionConfig(no_fuse_nodes=["l0_*"]))
     art_pin = compile_model_spec(build_model_spec(cfg_pin), cfg_pin)
     node_names = {n.name for n in art_pin.phase_graphs["decode"].nodes}
     assert "l0_mhc_attn_pre" in node_names and "l0_input_norm" in node_names
@@ -198,14 +201,16 @@ def test_manual_fusion_controls_disable_no_fuse_and_force() -> None:
 
     # 3. Explicit force_fusions validates strictly and fails fast on unknown/conflicting targets
     cfg_bad_force = EngineConfig(
+        model=GLM5NextConfig(),
         fusion=FusionConfig(
             force_fusions=[ForceFuseSpec(nodes=("l0_mhc_attn_pre", "l0_input_norm"), target="nonexistent_op")]
-        )
+        ),
     )
     with pytest.raises(ValueError, match="not registered in LightOps ISA"):
         compile_model_spec(build_model_spec(cfg_bad_force), cfg_bad_force)
 
     cfg_ok_force = EngineConfig(
+        model=GLM5NextConfig(),
         fusion=FusionConfig(
             disable_fusions=["*"],  # disable all auto fusions, force ONLY layer 0 attn pre+norm
             force_fusions=[
@@ -248,7 +253,7 @@ ffn_kind: dense
 
 def test_glm5_3_flash_yaml_matches_python_spec_exactly() -> None:
     yaml_path = Path(__file__).resolve().parents[1] / "models" / "yaml" / "glm5_3_flash.yaml"
-    cfg = EngineConfig()
+    cfg = EngineConfig(model=GLM5NextConfig())
     py_spec = build_model_spec(cfg)
     yaml_spec = load_model_spec_from_yaml(yaml_path, cfg)
 

@@ -176,11 +176,14 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
         kv_bk = f"{p}.self_attn.kv_b_proj.weight"
         if kv_bk in store:
             kv_b = store[kv_bk]
-            h_local = kv_b.shape[0] // (m.qk_nope_head_dim + m.v_head_dim)
-            kv_b_3d = kv_b.view(h_local, m.qk_nope_head_dim + m.v_head_dim, m.kv_lora_rank)
-            store[f"{p}.self_attn.w_uk"] = kv_b_3d[:, : m.qk_nope_head_dim, :].contiguous()
-            store[f"{p}.self_attn.w_uk_t"] = kv_b_3d[:, : m.qk_nope_head_dim, :].transpose(1, 2).contiguous()
-            store[f"{p}.self_attn.w_uv"] = kv_b_3d[:, m.qk_nope_head_dim :, :].contiguous()
+            qk_nope_dim = int(getattr(m, "qk_nope_head_dim", 256))
+            v_head_dim = int(getattr(m, "v_head_dim", qk_nope_dim))
+            kv_lora_rank = int(getattr(m, "kv_lora_rank", kv_b.shape[1]))
+            h_local = kv_b.shape[0] // (qk_nope_dim + v_head_dim)
+            kv_b_3d = kv_b.view(h_local, qk_nope_dim + v_head_dim, kv_lora_rank)
+            store[f"{p}.self_attn.w_uk"] = kv_b_3d[:, :qk_nope_dim, :].contiguous()
+            store[f"{p}.self_attn.w_uk_t"] = kv_b_3d[:, :qk_nope_dim, :].transpose(1, 2).contiguous()
+            store[f"{p}.self_attn.w_uv"] = kv_b_3d[:, qk_nope_dim:, :].contiguous()
 
         # 5. Squeeze KDA conv1d weights [D_local, 1, 4] -> [D_local, 4]
         for ck in (

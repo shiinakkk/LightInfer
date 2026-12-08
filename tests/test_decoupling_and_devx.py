@@ -32,11 +32,12 @@ from lightcompiler.frontend import build_model_spec, load_model_spec_from_yaml
 from lightinfer.config import EngineConfig, FusionConfig, ModelConfig, ParallelConfig
 from lightinfer.devx import compare_nodes_against_reference, run_ab_compare
 from lightinfer.runtime.model_runner import ModelRunner
+from models.glm5_next import GLM5NextConfig
 
 
 def _tiny_glm_config(*, tp_size: int = 1, disable_fusions: list[str] | None = None) -> EngineConfig:
     return EngineConfig(
-        model=ModelConfig(
+        model=GLM5NextConfig(
             model_type="glm5_next",
             num_hidden_layers=4,
             hidden_size=128,
@@ -128,8 +129,9 @@ def test_every_optimization_rule_is_independently_toggleable_and_equivalent(
 
 
 def test_symm_output_fusion_is_independently_toggleable_on_tp4() -> None:
-    on_cfg = EngineConfig(parallel=ParallelConfig(tp_size=4))
+    on_cfg = EngineConfig(model=GLM5NextConfig(), parallel=ParallelConfig(tp_size=4))
     off_cfg = EngineConfig(
+        model=GLM5NextConfig(),
         parallel=ParallelConfig(tp_size=4),
         fusion=FusionConfig(disable_fusions=["symm_output_fusion"]),
     )
@@ -797,3 +799,101 @@ def test_state_manager_bind_inversion_and_custom_non_layered_state() -> None:
     assert "phase_graphs" not in inspect.getsource(_MR._infer_rope_dim)
     assert "phase_graphs" not in inspect.getsource(_MR.init_states)
     assert "gqa_attention" not in inspect.getsource(_MR)
+
+
+def test_lightcompiler_and_models_have_zero_lightinfer_imports(tmp_path: Path) -> None:
+    """Enforce strict unidirectional DAG: lightinfer -> lightcompiler -> lightops, models -> lightcompiler,
+    and verify `lightcompiler/config.py` stays model-agnostic (zero GLM-5.3-Flash hardcoding)."""
+    repo_root = Path(__file__).resolve().parent.parent
+    offenders: list[str] = []
+    for pkg_dir in (repo_root / "lightcompiler", repo_root / "models"):
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "lightinfer" or alias.name.startswith("lightinfer."):
+                            offenders.append(f"{py_file.relative_to(repo_root)}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "lightinfer" or mod.startswith("lightinfer."):
+                        offenders.append(f"{py_file.relative_to(repo_root)}:{node.lineno}: from {mod} import ...")
+    assert not offenders, "Reverse imports into lightinfer found:\n  " + "\n  ".join(offenders)
+
+    # `lightcompiler/config.py` must be strictly model-agnostic (zero GLM-5.3-Flash fields/paths)
+    lc_cfg_src = (repo_root / "lightcompiler" / "config.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "GLM-5.3-Flash",
+        "dsa_layer_indices",
+        "num_mhc_streams",
+        "kda_head_dim",
+        "q_lora_rank",
+        "kv_lora_rank",
+        "index_topk",
+        "is_dsa_layer",
+    ):
+        assert forbidden not in lc_cfg_src, f"Model-specific symbol {forbidden!r} leaked into lightcompiler/config.py"
+
+    # Backwards-compatible re-exports in lightinfer.config point to the exact compiler-owned classes
+    from lightcompiler import config as lc_cfg
+    from lightinfer import config as li_cfg
+
+    for cls_name in ("ModelConfig", "ParallelConfig", "FusionConfig", "ForceFuseSpec", "CompileConfig"):
+        assert getattr(li_cfg, cls_name) is getattr(lc_cfg, cls_name)
+
+    # HF config.json auto-dispatch: glm5_next -> GLM5NextConfig; generic model -> ModelConfig
+    import json
+
+    glm_dir = tmp_path / "hf_glm"
+    glm_dir.mkdir()
+    (glm_dir / "config.json").write_text(json.dumps({"model_type": "glm5_next", "hidden_size": 4096}), encoding="utf-8")
+    loaded_glm = lc_cfg.ModelConfig.from_hf_config(glm_dir)
+    assert isinstance(loaded_glm, GLM5NextConfig)
+    assert loaded_glm.num_hidden_layers == 45
+
+    gen_dir = tmp_path / "hf_llama"
+    gen_dir.mkdir()
+    (gen_dir / "config.json").write_text(
+        json.dumps({"model_type": "custom_llama", "hidden_size": 2048, "num_hidden_layers": 16, "vocab_size": 32000}),
+        encoding="utf-8",
+    )
+    loaded_gen = lc_cfg.ModelConfig.from_hf_config(gen_dir)
+    assert type(loaded_gen) is lc_cfg.ModelConfig
+    assert loaded_gen.model_type == "custom_llama" and loaded_gen.num_hidden_layers == 16
+
+    # Standalone CompileConfig compiles glm5_next without touching EngineConfig or lightinfer runtime
+    standalone_cfg = lc_cfg.CompileConfig(
+        model=GLM5NextConfig(
+            num_hidden_layers=4,
+            dsa_layer_indices=(1, 3),
+            num_dense_layers=1,
+            hidden_size=256,
+            vocab_size=512,
+            intermediate_size=256,
+            moe_intermediate_size=128,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            num_attention_heads=4,
+            q_lora_rank=128,
+            kv_lora_rank=128,
+            qk_nope_head_dim=128,
+            v_head_dim=128,
+            index_n_heads=4,
+            index_head_dim=128,
+            index_topk=8,
+            kda_head_dim=64,
+        ),
+        parallel=lc_cfg.ParallelConfig(tp_size=1),
+        workspace_bytes=16 * 1024 * 1024,
+        max_prefill_tokens=1024,
+    )
+    spec = build_model_spec(standalone_cfg)
+    art = compile_model_spec(spec, standalone_cfg, runtime_import="import custom_rt as _rt")
+    assert "import custom_rt as _rt" in art.forward_source
+    assert "lightinfer" not in art.forward_source
+    assert art.workspace_bytes >= 16 * 1024 * 1024
+    tree = ast.parse(art.forward_source)
+    fn_defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    for phase_fn in ("forward_prefill", "forward_decode", "forward_verify"):
+        assert any(isinstance(n, ast.For) for n in ast.walk(fn_defs[phase_fn]))
+
