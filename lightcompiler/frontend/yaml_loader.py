@@ -281,6 +281,12 @@ def load_model_spec_from_yaml(
                 layer_indices=tuple(dsa_layer_list),
                 supports_prefix_cache=True,
                 supports_spec_rollback=True,
+                meta={
+                    "rope_dim": index_dim,
+                    "kv_lora_rank": kv_lora,
+                    "qk_rope_head_dim": 0 if mla_nope else 64,
+                    "index_head_dim": index_dim,
+                },
             )
         )
     if kda_layer_list:
@@ -291,6 +297,11 @@ def load_model_spec_from_yaml(
                 layer_indices=tuple(kda_layer_list),
                 supports_prefix_cache=True,
                 supports_spec_rollback=True,
+                meta={
+                    "num_heads": kda_heads,
+                    "head_dim": kda_head_dim,
+                    "short_conv_k": kda_conv_k,
+                },
             )
         )
     if gqa_layer_list:
@@ -301,6 +312,11 @@ def load_model_spec_from_yaml(
                 layer_indices=tuple(gqa_layer_list),
                 supports_prefix_cache=True,
                 supports_spec_rollback=True,
+                meta={
+                    "num_kv_heads": gqa_kv_heads,
+                    "head_dim": gqa_head_dim,
+                    "rope_dim": gqa_head_dim,
+                },
             )
         )
 

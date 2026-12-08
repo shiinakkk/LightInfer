@@ -4,7 +4,7 @@ import importlib
 import pkgutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from lightinfer.config import EngineConfig
 
@@ -42,9 +42,10 @@ class StateSpec:
 
     name: str
     manager_kind: str  # e.g. "dsa_kv" | "kda_state" | custom plugin name
-    layer_indices: tuple[int, ...]
+    layer_indices: tuple[int, ...] = ()
     supports_prefix_cache: bool = True
     supports_spec_rollback: bool = True
+    meta: dict[str, Any] = field(default_factory=dict, hash=False)
 
 
 @dataclass

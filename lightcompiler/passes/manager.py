@@ -261,7 +261,7 @@ def _graph_fingerprint(graph: MacroGraph) -> tuple[Any, ...]:
 
 
 class PassManager:
-    """Coordinates all `@register_rule` passes (core & optional) and external `IRPass` plugins."""
+    """Coordinates all `@register_rule` passes (core & optional) with per-pass SSA checks."""
 
     def __init__(self, *, verify_ssa: bool = True, log: PassExecutionLog | None = None) -> None:
         discover_builtin_rules()
@@ -274,13 +274,11 @@ class PassManager:
         graph: MacroGraph,
         cfg: EngineConfig,
         phase: str,
-        *,
-        include_plugins: bool = False,
     ) -> MacroGraph:
         """Execute an ordered tuple of pipeline stages end-to-end."""
         cur = graph
         for st in stages:
-            cur = self.run_stage(st, cur, cfg, phase, include_plugins=include_plugins)
+            cur = self.run_stage(st, cur, cfg, phase)
         return cur
 
     def run_stage(
@@ -289,10 +287,8 @@ class PassManager:
         graph: MacroGraph,
         cfg: EngineConfig,
         phase: str,
-        *,
-        include_plugins: bool = False,
     ) -> MacroGraph:
-        """Run all registered `@register_rule` passes (and optional IRPass plugins) for `stage`."""
+        """Run all registered `@register_rule` passes for `stage`."""
         cur = graph
         rules = list_registered_rules(stage=stage)
 
@@ -356,47 +352,5 @@ class PassManager:
                 )
             )
             cur = nxt
-
-        if include_plugins and stage in ("pre_lower", "post_lower", "post_fuse"):
-            from lightinfer.plugins.protocols import get_ir_passes
-
-            for plugin_pass in get_ir_passes(stage):
-                n_before = len(cur.nodes)
-                if not is_rule_enabled(plugin_pass.name, cfg):
-                    self.log.add(
-                        PassRecord(
-                            name=plugin_pass.name,
-                            stage=stage,
-                            phase=phase,
-                            status="disabled",
-                            nodes_before=n_before,
-                            nodes_after=n_before,
-                            elapsed_ms=0.0,
-                            changed=False,
-                            source="plugin",
-                        )
-                    )
-                    continue
-                fp_before = _graph_fingerprint(cur)
-                t0 = time.perf_counter()
-                nxt = plugin_pass.run(cur, cfg)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                if self.verify_ssa:
-                    verify_graph_ssa(nxt, pass_name=plugin_pass.name)
-                changed = _graph_fingerprint(nxt) != fp_before
-                self.log.add(
-                    PassRecord(
-                        name=plugin_pass.name,
-                        stage=stage,
-                        phase=phase,
-                        status="applied" if changed else "noop",
-                        nodes_before=n_before,
-                        nodes_after=len(nxt.nodes),
-                        elapsed_ms=elapsed_ms,
-                        changed=changed,
-                        source="plugin",
-                    )
-                )
-                cur = nxt
 
         return cur

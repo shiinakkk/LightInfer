@@ -631,3 +631,169 @@ def rms_norm(x, weight, eps=1e-6, out=None):
     )
     assert not ab_diff.all_passed
     assert runner.list_hot_kernels() == {}
+
+
+def test_state_manager_bind_inversion_and_custom_non_layered_state() -> None:
+    """Verify emitter delegates state/index binding to StateManager.bind() & prepare_step()."""
+    from lightcompiler.codegen.emitter import generate_code
+    from lightcompiler.frontend.spec import ModelSpec, StateSpec
+    from lightcompiler.ir import IRNode, MacroGraph, SymbolicTensor
+    from lightinfer.memory import DSAKVStateManager, KDAStateManager, StandardKVStateManager, StateManager
+    from lightinfer.runtime.context import BatchMeta, ExecContext
+
+    # 1. Built-ins implement the upgraded StateManager protocol (prepare_step + bind)
+    assert isinstance(KDAStateManager(1, 2), StateManager)
+    assert isinstance(DSAKVStateManager(1, 4), StateManager)
+    assert isinstance(StandardKVStateManager(1, 4), StateManager)
+
+    # 2. Compiled GLM-5.3-Flash forward uses _rt.bind_state, zero hardcoded buffer/table fields, and still folds loops
+    cfg = _tiny_glm_config()
+    art = compile_model_spec(build_model_spec(cfg), cfg)
+    src = art.forward_source
+    assert "_rt.bind_state(" in src
+    assert "for layer in range(" in src
+    for forbidden in (
+        ".ssm_buffer[",
+        ".conv_q_buffer[",
+        ".conv_k_buffer[",
+        ".conv_v_buffer[",
+        ".kv_buffer[",
+        ".indexer_buffer[",
+        ".k_buffer[",
+        ".v_buffer[",
+        "ctx.batch_meta.block_table",
+        "ctx.batch_meta.kda_cache_indices",
+    ):
+        assert forbidden not in src, f"Hardcoded state access leaked into generated forward: {forbidden}"
+
+    # 3. Cross-layer shared + self-addressed StateManager works via prepare_step() + bind()
+    class _CrossLayerSharedDSAState:
+        name = "dsa_kv"
+
+        def __init__(self) -> None:
+            self.shared_kv = torch.zeros((4, 16, 32), dtype=torch.bfloat16)
+            self.shared_idx = torch.zeros((4, 16, 16), dtype=torch.bfloat16)
+            self.prepared_batches: list[Any] = []
+            self.bound_layers: list[int | None] = []
+            self.cur_bt = torch.zeros((1, 4), dtype=torch.int32)
+            self.cur_sl = torch.ones((1,), dtype=torch.int32)
+            self.cur_slots = torch.zeros((1,), dtype=torch.int32)
+
+        def alloc(self, req_id: str, num_units: int) -> list[int]:
+            return list(range(num_units))
+
+        def free(self, handles: list[int] | tuple[int, ...]) -> None:
+            pass
+
+        def checkpoint(self, req_id: str, token_pos: int) -> list[int]:
+            return []
+
+        def restore(self, req_id: str, handles: list[int]) -> None:
+            pass
+
+        def snapshot_for_spec(self, batch: Any) -> None:
+            pass
+
+        def commit_spec(self, batch: Any, accept_lens: torch.Tensor) -> None:
+            pass
+
+        def evict_to_tier(self, handles: list[int], ctx: Any) -> None:
+            pass
+
+        def prefetch_from_tier(self, handles: list[int], ctx: Any) -> None:
+            pass
+
+        def prepare_step(self, batch: Any, ctx: Any) -> None:
+            self.prepared_batches.append(batch)
+            self.cur_sl.fill_(int(ctx.batch_meta.seq_lens[0].item()))
+
+        def bind(self, op: str, ctx: Any, *, layer: int | None = None, phase: str = "decode", **kwargs: Any) -> Any:
+            self.bound_layers.append(layer)
+            if op == "dsa_indexer_topk":
+                return self.shared_idx, self.cur_bt, self.cur_sl
+            if op == "indexer_rope_write_paged_kv":
+                return self.shared_idx, self.cur_slots, self.shared_kv
+            return self.shared_kv
+
+    shared_mgr = _CrossLayerSharedDSAState()
+    assert isinstance(shared_mgr, StateManager)
+    ctx = ExecContext.create("cpu", workspace_bytes=1024 * 1024)
+    ctx.batch_meta = BatchMeta(
+        positions=torch.tensor([0], dtype=torch.int32),
+        slot_mapping=torch.tensor([0], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([7], dtype=torch.int32),
+        kda_cache_indices=torch.tensor([0], dtype=torch.int32),
+        extra={"engram_keys": torch.tensor([42], dtype=torch.int32)},
+    )
+    shared_mgr.prepare_step({"req_id": "r0"}, ctx)
+    # Two distinct logical layers transparently bind to the SAME shared buffer & manager-owned seq_lens
+    kv0 = shared_mgr.bind("dsa_sparse_mla_decode", ctx, layer=3, phase="decode")
+    kv1 = shared_mgr.bind("dsa_sparse_mla_decode", ctx, layer=7, phase="decode")
+    assert kv0 is kv1 and kv0 is shared_mgr.shared_kv
+    _, _, sl_bound = shared_mgr.bind("dsa_indexer_topk", ctx, layer=7, phase="decode")
+    assert int(sl_bound[0].item()) == 7 and shared_mgr.bound_layers == [3, 7, 7]
+
+    # 4. Non-layered global state (no `layer` attr) emits bind_state(..., layer=None) and reads BatchMeta.extra
+    class _GlobalEngramState:
+        def __init__(self) -> None:
+            self.table = torch.arange(64, dtype=torch.float32)
+
+        def bind(self, op: str, ctx: Any, *, layer: int | None = None, phase: str = "decode", **kwargs: Any) -> Any:
+            assert layer is None
+            return self.table[ctx.batch_meta.extra["engram_keys"]]
+
+    g = MacroGraph(model_type="engram_test", hidden_size=16, vocab_size=32)
+    x = g.add_input("input_ids", ("T",), "int64")
+    y = g.add_node(
+        IRNode(
+            name="global_mem_read",
+            semantic_op="engram_lookup",
+            target_lightop="engram_lookup",
+            inputs=(x,),
+            outputs=(SymbolicTensor("mem_1", ("T", 16), "bf16"),),
+            state_name="global_engram",
+        )
+    )[0]
+    g.outputs = (y,)
+    dummy_spec = ModelSpec(
+        model_type="engram_test",
+        hidden_size=16,
+        vocab_size=32,
+        num_layers=1,
+        states=(StateSpec(name="global_engram", manager_kind="global_engram"),),
+    )
+    custom_art = generate_code(
+        spec=dummy_spec,
+        phase_graphs={"prefill": g, "decode": g.clone(), "verify": g.clone()},
+        workspace_bytes=1024,
+    )
+    assert "_rt.bind_state(" in custom_art.forward_source
+    assert "states['global_engram'], 'engram_lookup', ctx, layer=None" in custom_art.forward_source
+    assert "state=global_mem_read_state_view" in custom_art.forward_source
+    engram_mgr = _GlobalEngramState()
+    bound_val = engram_mgr.bind("engram_lookup", ctx, layer=None, phase="decode")
+    assert int(bound_val[0].item()) == 42
+
+    # 5. RequestPageTable + Scheduler propagate arbitrary RadixCache state handles (zero "dsa_kv" hardcoding)
+    from lightinfer.config import SchedulerConfig
+    from lightinfer.memory.radix_cache import RadixCache
+    from lightinfer.runtime.request import Request
+    from lightinfer.runtime.scheduler import Scheduler
+
+    rc = RadixCache(state_managers={}, chunk_size=4)
+    rc.insert_chunk(rc.root, [10, 20, 30, 40], {"kv_cache": [3, 4], "global_engram": [99]})
+    sched = Scheduler(SchedulerConfig(enable_radix_cache=True), radix_cache=rc)
+    req = Request(req_id="r-generic", prompt_token_ids=[10, 20, 30, 40, 50])
+    sched.add_request(req)
+    assert req.page_table.get_handles("kv_cache") == [3, 4]
+    assert req.page_table.get_handles("global_engram") == [99]
+    assert req.page_table.num_cached_tokens == 4
+
+    # 6. ModelRunner derives RoPE/KV dims purely from StateSpec.meta (never inspects compiled IR nodes)
+    import inspect
+    from lightinfer.runtime.model_runner import ModelRunner as _MR
+
+    assert "phase_graphs" not in inspect.getsource(_MR._infer_rope_dim)
+    assert "phase_graphs" not in inspect.getsource(_MR.init_states)
+    assert "gqa_attention" not in inspect.getsource(_MR)

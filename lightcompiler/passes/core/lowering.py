@@ -84,7 +84,6 @@ def lower_graph_for_phase(
     phase: str,
     *,
     pass_manager: PassManager | None = None,
-    include_plugins: bool = False,
 ) -> MacroGraph:
     """Execute the declarative per-phase pipeline (`PHASE_PIPELINE_STAGES`) via PassManager."""
     pm = pass_manager if pass_manager is not None else PassManager()
@@ -93,5 +92,4 @@ def lower_graph_for_phase(
         graph,
         cfg,
         phase,
-        include_plugins=include_plugins,
     )

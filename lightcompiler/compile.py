@@ -18,7 +18,7 @@ def compile_model_spec(
     unroll_layers: bool = False,
     verify_ssa: bool = True,
 ) -> CompiledModelArtifact:
-    """Run the full 4-pass white-box compiler pipeline via PassManager (rules + plugins + SSA check)."""
+    """Run the full white-box compiler pipeline via PassManager (auto-discovered rules + SSA check)."""
     report = verify_model_spec(spec, cfg, checkpoint_weight_keys=checkpoint_weight_keys)
     if not report.ok:
         raise ValueError("ModelSpec static verification failed:\n  " + "\n  ".join(report.errors))
@@ -28,7 +28,7 @@ def compile_model_spec(
     assert isinstance(base_graph, MacroGraph)
 
     pm = PassManager(verify_ssa=verify_ssa)
-    base_graph = pm.run_pipeline(PRE_PHASE_STAGES, base_graph, cfg, "all", include_plugins=True)
+    base_graph = pm.run_pipeline(PRE_PHASE_STAGES, base_graph, cfg, "all")
 
     phase_graphs: dict[str, MacroGraph] = {}
     for phase in ("prefill", "decode", "verify"):
@@ -37,7 +37,6 @@ def compile_model_spec(
             cfg,
             phase=phase,
             pass_manager=pm,
-            include_plugins=True,
         )
 
     ws_bytes = plan_workspace_bytes(phase_graphs["prefill"], cfg)

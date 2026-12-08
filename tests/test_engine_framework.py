@@ -16,10 +16,7 @@ from lightinfer.ipc.protocol import (
     decode_message,
     encode_message,
 )
-from lightinfer.memory.radix_cache import RadixCache
-from lightinfer.plugins import get_ir_passes, load_plugin_file
-from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
-from lightinfer.plugins.builtin.kda_state import KDAStateManager
+from lightinfer.memory import DSAKVStateManager, KDAStateManager, RadixCache
 from lightinfer.runtime.request import Request, RequestStatus, SamplingParams
 from lightinfer.runtime.scheduler import Scheduler
 from lightcompiler.frontend import build_model_spec, load_model_spec_from_yaml
@@ -92,25 +89,6 @@ def test_compiler_two_level_lowering_and_codegen(tmp_path: Path) -> None:
     } <= locals_in_decode
     assert "lightops.ops.kda_replayssm_verify" in src
     assert "ctx.record_probe(" in src
-
-
-def test_dynamic_user_py_plugin_loader(tmp_path: Path) -> None:
-    plugin_code = """
-from lightinfer.plugins.protocols import register_ir_pass
-
-class DummyHiSparsePass:
-    name = "test_hisparse_prefetch_pass"
-    stage = "post_lower"
-    def run(self, graph, cfg):
-        return graph
-
-register_ir_pass(DummyHiSparsePass())
-"""
-    plugin_file = tmp_path / "my_hisparse_plugin.py"
-    plugin_file.write_text(plugin_code, encoding="utf-8")
-    load_plugin_file(plugin_file)
-    names = [p.name for p in get_ir_passes("post_lower")]
-    assert "test_hisparse_prefetch_pass" in names
 
 
 def test_generic_radix_cache_with_state_managers() -> None:

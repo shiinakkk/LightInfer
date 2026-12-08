@@ -161,7 +161,5 @@ class EngineConfig:
     spec: SpecConfig = field(default_factory=SpecConfig)
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
     fusion: FusionConfig = field(default_factory=FusionConfig)
-    plugins: list[str] = field(default_factory=list)
-    scheduling_policy: str = "default"
     dump_generated_dir: str | None = None
     use_dummy_weights: bool = False

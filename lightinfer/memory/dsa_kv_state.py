@@ -5,7 +5,7 @@ from typing import Any
 
 import torch
 
-from lightinfer.plugins.protocols import register_state_manager
+from lightinfer.memory.state import register_state_manager
 
 
 @register_state_manager("dsa_kv")
@@ -13,6 +13,7 @@ class DSAKVStateManager:
     """Built-in StateManager for 11-layer DSA Paged MLA Latent KV + Indexer Key Cache."""
 
     name = "dsa_kv"
+    is_paged: bool = True
 
     def __init__(
         self,
@@ -42,6 +43,7 @@ class DSAKVStateManager:
         self.layer_to_slot: dict[int, int] = {l: i for i, l in enumerate(self.layer_indices)}
 
         self._free_pages: deque[int] = deque(range(num_pages))
+        self._req_handles: dict[str, list[int]] = {}
         self.kv_buffer: torch.Tensor | None = None
         self.indexer_buffer: torch.Tensor | None = None
 
@@ -75,6 +77,21 @@ class DSAKVStateManager:
     def free(self, handles: list[int] | tuple[int, ...]) -> None:
         self._free_pages.extend(handles)
 
+    def ensure_req(self, req_id: str, total_tokens: int) -> list[int]:
+        pages = self._req_handles.setdefault(req_id, [])
+        need_pages = (total_tokens + self.page_size - 1) // self.page_size
+        if need_pages > len(pages):
+            pages.extend(self.alloc(req_id, need_pages - len(pages)))
+        return pages
+
+    def release_req(self, req_id: str) -> None:
+        pages = self._req_handles.pop(req_id, None)
+        if pages:
+            self.free(pages)
+
+    def capture_dummy_handle(self) -> int:
+        return max(0, self.num_pages - 1)
+
     def checkpoint(self, req_id: str, token_pos: int) -> list[int]:
         return []
 
@@ -92,3 +109,35 @@ class DSAKVStateManager:
 
     def prefetch_from_tier(self, handles: list[int], ctx: Any) -> None:
         return None
+
+    def prepare_step(self, batch: Any, ctx: Any) -> None:
+        del batch, ctx
+        return None
+
+    def bind(
+        self,
+        op: str,
+        ctx: Any,
+        *,
+        layer: int | None = None,
+        phase: str = "decode",
+        t_len: int | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Bind layer-local (or custom) DSA paged KV / indexer views + per-step tables for `op`."""
+        del kwargs
+        meta = getattr(ctx, "batch_meta", None)
+        slot = int(self.layer_to_slot[layer]) if layer is not None else 0
+        if op == "indexer_rope_write_paged_kv":
+            return self.indexer_buffer[slot], meta.slot_mapping, self.kv_buffer[slot]
+        if op == "dsa_indexer_topk":
+            if phase == "prefill":
+                n_tok = int(t_len) if t_len is not None else int(meta.positions.shape[0])
+                bt = meta.block_table[:1].expand(n_tok, -1).contiguous()
+                sl = (meta.positions + 1).to(torch.int32).contiguous()
+            else:
+                bt, sl = meta.block_table, meta.seq_lens
+            return self.indexer_buffer[slot], bt, sl
+        if op in ("dsa_sparse_mla_prefill", "dsa_sparse_mla_decode"):
+            return self.kv_buffer[slot]
+        return self.kv_buffer[slot] if (layer is not None and self.kv_buffer is not None) else self

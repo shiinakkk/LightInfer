@@ -93,7 +93,7 @@ def test_replica_single_step_max_new_tokens_1_zero_decode_and_cancel(
     assert isinstance(events_1[2], EndEvent) and events_1[2].finish_reason == "length"
     assert driver.prefill_steps == 1
     assert driver.decode_steps == 0
-    assert runner._req_kda_slot == {} and runner._req_paged_pages == {}
+    assert runner.active_request_handles() == {}
 
     # 2. Multi-token output matches offline runner.generate() token-for-token
     expected = runner.generate([5, 10, 15], max_new_tokens=4, temperature=0.0, req_id="ref")
@@ -111,7 +111,7 @@ def test_replica_single_step_max_new_tokens_1_zero_decode_and_cancel(
     streamed_toks = [t for ev in events_4 if isinstance(ev, DeltaEvent) for t in ev.token_ids]
     assert streamed_toks == expected
     assert driver.decode_steps == 3
-    assert runner._req_kda_slot == {} and runner._req_paged_pages == {}
+    assert runner.active_request_handles() == {}
 
     # 3. Cancel after first token -> frees slots cleanly, next request reuses slot without stale tokens
     events_c: list[SessionEvent] = []
@@ -129,7 +129,7 @@ def test_replica_single_step_max_new_tokens_1_zero_decode_and_cancel(
         pass
     assert isinstance(events_c[-1], EndEvent) and events_c[-1].finish_reason == "abort"
     assert events_c[-1].completion_tokens == 1
-    assert runner._req_kda_slot == {} and runner._req_paged_pages == {}
+    assert runner.active_request_handles() == {}
 
     # Follow-up request after cancel produces exact expected tokens
     events_after: list[SessionEvent] = []
@@ -311,11 +311,10 @@ def test_http_server_sglang_and_openai_streaming_parity_disconnect_and_hot_reloa
                             break
                 # Wait briefly for replica step safepoint to observe cancellation and release slots
                 for _ in range(40):
-                    if not runner._req_kda_slot and not runner._req_paged_pages:
+                    if not runner.active_request_handles():
                         break
                     await asyncio.sleep(0.05)
-                assert runner._req_kda_slot == {}
-                assert runner._req_paged_pages == {}
+                assert runner.active_request_handles() == {}
 
                 # 6. Live zero-restart Admin hot-reload forward & kernel over HTTP
                 rf = await client.post(

@@ -5,8 +5,6 @@ from dataclasses import dataclass
 
 from lightinfer.config import SchedulerConfig
 from lightinfer.memory.radix_cache import RadixCache
-from lightinfer.plugins.builtin.default_policy import DefaultSchedulingPolicy
-from lightinfer.plugins.protocols import SchedulingPolicy
 from lightinfer.runtime.request import Request, RequestStatus
 
 
@@ -22,17 +20,15 @@ class ScheduledBatch:
 
 
 class Scheduler:
-    """Continuous Batching + Chunked Prefill (16384) mechanics with pluggable SchedulingPolicy."""
+    """Continuous Batching + Chunked Prefill (16384) with PD-interleaved scheduling."""
 
     def __init__(
         self,
         cfg: SchedulerConfig,
         radix_cache: RadixCache | None = None,
-        policy: SchedulingPolicy | None = None,
     ) -> None:
         self.cfg = cfg
         self.radix_cache = radix_cache
-        self.policy: SchedulingPolicy = policy or DefaultSchedulingPolicy()
         self.waiting: deque[Request] = deque()
         self.prefilling: list[Request] = []
         self.decoding: list[Request] = []
@@ -43,7 +39,9 @@ class Scheduler:
             match = self.radix_cache.match_prefix(req.prompt_token_ids)
             if match.matched_tokens > 0:
                 usable = min(match.matched_tokens, max(0, req.prompt_len - 1))
-                req.page_table.dsa_pages.extend(match.accumulated_handles.get("dsa_kv", []))
+                for state_name, handles in match.accumulated_handles.items():
+                    if handles:
+                        req.page_table.extend_handles(state_name, handles)
                 req.page_table.num_cached_tokens = usable
                 req.page_table.num_computed_tokens = usable
         self.waiting.append(req)
@@ -66,12 +64,10 @@ class Scheduler:
         if not has_prefill and not has_decode:
             return ScheduledBatch(phase="idle", requests=[], token_chunks=[])
 
-        if self.policy.should_run_prefill(
-            has_prefill=has_prefill,
-            has_decode=has_decode,
-            steps_since_prefill=self._steps_since_prefill,
-            prefill_decode_interval=self.cfg.prefill_decode_interval,
-        ):
+        should_prefill = has_prefill and (
+            not has_decode or self._steps_since_prefill >= self.cfg.prefill_decode_interval
+        )
+        if should_prefill:
             budget = self.cfg.chunked_prefill_size
             chosen: list[Request] = []
             chunks: list[tuple[int, int]] = []

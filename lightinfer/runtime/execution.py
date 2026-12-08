@@ -39,6 +39,59 @@ def state_slot(state_mgr: Any, *, layer: int) -> int:
     return int(state_mgr.layer_to_slot[layer])
 
 
+def bind_state(
+    state_mgr: Any,
+    op: str,
+    ctx: ExecContext | None,
+    *,
+    layer: int | None = None,
+    phase: str = "decode",
+    **kwargs: Any,
+) -> Any:
+    """Delegate state/index binding to `state_mgr.bind(...)` (supports arbitrary non-layered/custom states).
+
+    Falls back cleanly for legacy mock/dict state objects that do not implement `.bind()`.
+    """
+    bind_fn = getattr(state_mgr, "bind", None)
+    if callable(bind_fn):
+        return bind_fn(op, ctx, layer=layer, phase=phase, **kwargs)
+
+    # Legacy fallback for plain mock objects without `.bind()`
+    if not hasattr(state_mgr, "layer_to_slot"):
+        return state_mgr
+    meta = getattr(ctx, "batch_meta", None)
+    slot = int(state_mgr.layer_to_slot[layer]) if layer is not None else 0
+    if op == "causal_conv1d_prefill":
+        field = str(kwargs.get("field") or "conv_q_buffer")
+        return getattr(state_mgr, field)[slot], meta.kda_cache_indices, meta.cu_seqlens
+    if op == "causal_conv1d_update":
+        field = str(kwargs.get("field") or "conv_q_buffer")
+        return getattr(state_mgr, field)[slot], meta.kda_cache_indices
+    if op == "kda_chunk_prefill":
+        return state_mgr.ssm_buffer[slot], int(meta.kda_cache_indices[0].item())
+    if op == "kda_recurrent_decode":
+        return state_mgr.ssm_buffer[slot], meta.kda_cache_indices
+    if op == "kda_replayssm_verify":
+        return state_mgr.ssm_buffer[slot], meta.kda_cache_indices, meta.accept_lens
+    if op == "indexer_rope_write_paged_kv":
+        return state_mgr.indexer_buffer[slot], meta.slot_mapping, state_mgr.kv_buffer[slot]
+    if op == "dsa_indexer_topk":
+        t_len = int(kwargs.get("t_len") or meta.positions.shape[0])
+        bt, sl = dsa_block_table_and_seqlens(ctx, t_len, phase)
+        return state_mgr.indexer_buffer[slot], bt, sl
+    if op in ("dsa_sparse_mla_prefill", "dsa_sparse_mla_decode"):
+        return state_mgr.kv_buffer[slot]
+    if op == "gqa_attention":
+        return (
+            state_mgr.k_buffer[slot],
+            state_mgr.v_buffer[slot],
+            meta.slot_mapping,
+            meta.block_table,
+            meta.seq_lens,
+        )
+    return state_mgr
+
+
 def enter_aux_stream(
     ctx: ExecContext | None,
     tensors: tuple[torch.Tensor, ...],
@@ -96,6 +149,14 @@ def dsa_block_table_and_seqlens(
 
 def inv_sqrt(dim: int) -> float:
     return 1.0 / math.sqrt(float(dim))
+
+
+def prefill_lm_head_input(x: torch.Tensor, ctx: ExecContext | None) -> torch.Tensor:
+    """Slice to the last token before final_norm + lm_head in prefill unless full logits are requested."""
+    meta = getattr(ctx, "batch_meta", None)
+    if meta is not None and getattr(meta, "return_all_logits", False):
+        return x
+    return x[-1:]
 
 
 def moe_masked_m_max(num_tokens: int) -> int:

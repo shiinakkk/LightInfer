@@ -6,11 +6,15 @@ from typing import Any
 
 import torch
 
+from lightinfer.memory.state import register_state_manager
 
+
+@register_state_manager("kv_cache")
 class StandardKVStateManager:
     """Manages standard paged K/V caches [num_layers, num_pages, page_size, num_kv_heads, head_dim]."""
 
     name: str = "kv_cache"
+    is_paged: bool = True
     supports_prefix_cache: bool = True
     supports_spec_rollback: bool = True
 
@@ -36,6 +40,7 @@ class StandardKVStateManager:
         self.layer_to_slot = {layer: idx for idx, layer in enumerate(self.layer_indices)}
         self.device = torch.device(device)
         self._free_pages: list[int] = list(range(num_pages - 1, -1, -1))
+        self._req_handles: dict[str, list[int]] = {}
         self._checkpoints: dict[int, tuple[str, int]] = {}
         self._next_ckpt_id = 1
 
@@ -65,6 +70,21 @@ class StandardKVStateManager:
     def free(self, handles: list[int]) -> None:
         self._free_pages.extend(handles)
 
+    def ensure_req(self, req_id: str, total_tokens: int) -> list[int]:
+        pages = self._req_handles.setdefault(req_id, [])
+        need_pages = (total_tokens + self.page_size - 1) // self.page_size
+        if need_pages > len(pages):
+            pages.extend(self.alloc(req_id, need_pages - len(pages)))
+        return pages
+
+    def release_req(self, req_id: str) -> None:
+        pages = self._req_handles.pop(req_id, None)
+        if pages:
+            self.free(pages)
+
+    def capture_dummy_handle(self) -> int:
+        return max(0, self.num_pages - 1)
+
     def checkpoint(self, req_id: str, token_pos: int) -> int:
         cid = self._next_ckpt_id
         self._next_ckpt_id += 1
@@ -87,3 +107,31 @@ class StandardKVStateManager:
 
     def prefetch_from_tier(self, handles: list[int], ctx: Any) -> None:
         del handles, ctx
+
+    def prepare_step(self, batch: Any, ctx: Any) -> None:
+        del batch, ctx
+
+    def bind(
+        self,
+        op: str,
+        ctx: Any,
+        *,
+        layer: int | None = None,
+        phase: str = "decode",
+        **kwargs: Any,
+    ) -> Any:
+        """Bind layer-local (or custom) paged K/V buffers + per-step addressing for `op`."""
+        del phase, kwargs
+        meta = getattr(ctx, "batch_meta", None)
+        slot = int(self.layer_to_slot[layer]) if layer is not None else 0
+        if op == "gqa_attention":
+            return (
+                self.k_buffer[slot],
+                self.v_buffer[slot],
+                meta.slot_mapping,
+                meta.block_table,
+                meta.seq_lens,
+            )
+        if layer is not None and self.k_buffer is not None and self.v_buffer is not None:
+            return self.k_buffer[slot], self.v_buffer[slot]
+        return self

@@ -26,12 +26,15 @@ from lightcompiler.codegen import CompiledModelArtifact
 from lightcompiler.compile import compile_model_spec
 from lightcompiler.frontend import ModelSpec, build_model_spec
 from lightinfer.config import EngineConfig
-from lightinfer.plugins.builtin.dsa_kv_state import DSAKVStateManager
-from lightinfer.plugins.builtin.kda_state import KDAStateManager
-from lightinfer.plugins.builtin.kv_state import StandardKVStateManager
-from lightinfer.plugins.protocols import Speculator, get_speculator
+from lightinfer.memory import (
+    DSAKVStateManager,
+    KDAStateManager,
+    StandardKVStateManager,
+    get_state_manager,
+)
 from lightinfer.runtime.context import BatchMeta, ExecContext
 from lightinfer.runtime.cuda_graph import CudaGraphRunner
+from lightinfer.runtime.speculator import Speculator, get_speculator
 from lightinfer.weights.loader import WeightStore, load_dummy_weights, load_safetensors_weights
 
 
@@ -155,22 +158,17 @@ class ModelRunner:
         )
         self.weights: WeightStore | None = None
         self.states: dict[str, Any] = {}
-        self._req_kda_slot: dict[str, int] = {}
-        self._req_paged_pages: dict[str, list[int]] = {}
         self._req_seq_len: dict[str, int] = {}
         self._decode_graph_buffers: dict[int, dict[str, Any]] = {}
         self._capture_max_pages: int = 64
 
     def _infer_rope_dim(self) -> int:
-        # Derive RoPE dim from declared states or graph attrs when non-GLM models are used
-        state_kinds = {s.manager_kind for s in self.spec.states}
-        if "kv_cache" in state_kinds and "dsa_kv" not in state_kinds:
-            g = self.artifact.phase_graphs.get("decode")
-            if g is not None:
-                for n in g.nodes:
-                    if n.target_lightop == "gqa_attention" and "head_dim" in n.attrs:
-                        return int(n.attrs["head_dim"])
-            return max(2, self.spec.hidden_size // max(1, self.cfg.model.num_attention_heads))
+        # Derive RoPE dim strictly from declarative StateSpec.meta (zero IR node inspection)
+        for st in self.spec.states:
+            if "rope_dim" in st.meta:
+                return int(st.meta["rope_dim"])
+            if "head_dim" in st.meta:
+                return int(st.meta["head_dim"])
         return self.cfg.model.index_head_dim
 
     # ------------------------------------------------------------------
@@ -539,33 +537,21 @@ class ModelRunner:
     def snapshot_states(self) -> dict[str, Any]:
         """Deep-clone runtime state buffers & allocation maps for deterministic A/B & node diff."""
         snap: dict[str, Any] = {
-            "_req_kda_slot": dict(self._req_kda_slot),
-            "_req_paged_pages": {k: list(v) for k, v in self._req_paged_pages.items()},
             "_req_seq_len": dict(self._req_seq_len),
             "managers": {},
         }
         for name, mgr in self.states.items():
             m_snap: dict[str, Any] = {}
-            for attr in (
-                "ssm_buffer",
-                "conv_q_buffer",
-                "conv_k_buffer",
-                "conv_v_buffer",
-                "replay_ring",
-                "kv_buffer",
-                "indexer_buffer",
-                "k_buffer",
-                "v_buffer",
-            ):
-                val = getattr(mgr, attr, None)
+            for attr, val in vars(mgr).items():
                 if isinstance(val, torch.Tensor):
                     m_snap[attr] = val.detach().clone()
-            for list_attr in ("_free_slots", "_free_pages"):
-                val = getattr(mgr, list_attr, None)
-                if isinstance(val, list):
-                    m_snap[list_attr] = ("list", list(val))
-                elif type(val).__name__ == "deque":
-                    m_snap[list_attr] = ("deque", list(val))
+                elif attr == "_req_handles" and isinstance(val, dict):
+                    m_snap[attr] = ("req_handles", {k: list(v) for k, v in val.items()})
+                elif attr in ("_free_slots", "_free_pages"):
+                    if isinstance(val, list):
+                        m_snap[attr] = ("list", list(val))
+                    elif type(val).__name__ == "deque":
+                        m_snap[attr] = ("deque", list(val))
             snap["managers"][name] = m_snap
         return snap
 
@@ -573,8 +559,6 @@ class ModelRunner:
         """Restore runtime state buffers & allocation maps from `snapshot_states()`."""
         from collections import deque
 
-        self._req_kda_slot = dict(snapshot["_req_kda_slot"])
-        self._req_paged_pages = {k: list(v) for k, v in snapshot["_req_paged_pages"].items()}
         self._req_seq_len = dict(snapshot["_req_seq_len"])
         for name, m_snap in snapshot["managers"].items():
             mgr = self.states[name]
@@ -583,7 +567,10 @@ class ModelRunner:
                     getattr(mgr, attr).copy_(val)
                 elif isinstance(val, tuple) and len(val) == 2:
                     kind, items = val
-                    setattr(mgr, attr, deque(items) if kind == "deque" else list(items))
+                    if kind == "req_handles":
+                        setattr(mgr, attr, {k: list(v) for k, v in items.items()})
+                    else:
+                        setattr(mgr, attr, deque(items) if kind == "deque" else list(items))
 
     # ------------------------------------------------------------------
     # Weights & Generic State Initialization (Model-Agnostic via StateSpec)
@@ -631,14 +618,16 @@ class ModelRunner:
         self.states = {}
 
         for st in self.spec.states:
+            meta = st.meta
             if st.manager_kind == "kda_state":
-                heads_per_rank = m.num_attention_heads // max(1, self.tp_size)
+                num_heads = int(meta.get("num_heads", m.num_attention_heads))
+                heads_per_rank = max(1, num_heads // max(1, self.tp_size))
                 self.states[st.name] = KDAStateManager(
                     num_kda_layers=len(st.layer_indices),
                     num_slots=num_kda_slots,
                     num_heads_per_rank=heads_per_rank,
-                    head_dim=m.kda_head_dim,
-                    short_conv_k=m.short_conv_kernel_size,
+                    head_dim=int(meta.get("head_dim", m.kda_head_dim)),
+                    short_conv_k=int(meta.get("short_conv_k", m.short_conv_kernel_size)),
                     layer_indices=st.layer_indices,
                     device=self.device,
                     allocate_tensors=True,
@@ -648,9 +637,9 @@ class ModelRunner:
                     num_dsa_layers=len(st.layer_indices),
                     num_pages=pages_count,
                     page_size=self.cfg.memory.page_size,
-                    kv_lora_rank=m.kv_lora_rank,
-                    qk_rope_head_dim=m.qk_rope_head_dim,
-                    index_head_dim=m.index_head_dim,
+                    kv_lora_rank=int(meta.get("kv_lora_rank", m.kv_lora_rank)),
+                    qk_rope_head_dim=int(meta.get("qk_rope_head_dim", m.qk_rope_head_dim)),
+                    index_head_dim=int(meta.get("index_head_dim", m.index_head_dim)),
                     kv_dtype=kv_dtype,
                     indexer_dtype=torch.bfloat16,
                     layer_indices=st.layer_indices,
@@ -658,16 +647,8 @@ class ModelRunner:
                     allocate_tensors=True,
                 )
             elif st.manager_kind == "kv_cache":
-                # Infer kv_heads and head_dim from compiled graph attrs
-                num_kv_heads = m.num_attention_heads
-                head_dim = self._infer_rope_dim()
-                g = self.artifact.phase_graphs.get("decode")
-                if g is not None:
-                    for n in g.nodes:
-                        if n.target_lightop == "gqa_attention":
-                            num_kv_heads = int(n.attrs.get("num_kv_heads", num_kv_heads))
-                            head_dim = int(n.attrs.get("head_dim", head_dim))
-                            break
+                num_kv_heads = int(meta.get("num_kv_heads", m.num_attention_heads))
+                head_dim = int(meta.get("head_dim", self._infer_rope_dim()))
                 kv_heads_per_rank = max(1, num_kv_heads // max(1, self.tp_size))
                 self.states[st.name] = StandardKVStateManager(
                     num_layers=len(st.layer_indices),
@@ -680,42 +661,56 @@ class ModelRunner:
                     device=self.device,
                     allocate_tensors=True,
                 )
+            else:
+                mgr_cls = get_state_manager(st.manager_kind)
+                self.states[st.name] = mgr_cls(
+                    layer_indices=st.layer_indices,
+                    device=self.device,
+                    allocate_tensors=True,
+                    **meta,
+                )
         return self.states
 
-    def _paged_state_name(self) -> str | None:
-        if "dsa_kv" in self.states:
-            return "dsa_kv"
-        if "kv_cache" in self.states:
-            return "kv_cache"
-        return None
+    def _prepare_states_for_step(self, batch: Any) -> None:
+        """Let every StateManager refresh its own per-step (fixed-address) state/index views."""
+        for sm in self.states.values():
+            prep = getattr(sm, "prepare_step", None)
+            if callable(prep):
+                prep(batch, self.ctx)
 
     def _ensure_req_allocated(self, req_id: str, total_tokens: int) -> tuple[int, list[int]]:
-        page_size = self.cfg.memory.page_size
-        kda_slot = 0
-        if "kda_state" in self.states:
-            if req_id not in self._req_kda_slot:
-                self._req_kda_slot[req_id] = self.states["kda_state"].alloc(req_id, 1)[0]
-            kda_slot = self._req_kda_slot[req_id]
-
-        paged_name = self._paged_state_name()
-        pages = self._req_paged_pages.setdefault(req_id, [])
+        """Delegate per-request allocation to each StateManager without hardcoding state names."""
         if req_id not in self._req_seq_len:
             self._req_seq_len[req_id] = 0
-        if paged_name is not None:
-            need_pages = (total_tokens + page_size - 1) // page_size
-            if need_pages > len(pages):
-                pages.extend(self.states[paged_name].alloc(req_id, need_pages - len(pages)))
-        return kda_slot, pages
+        slot_handle = 0
+        paged_handles: list[int] = []
+        for sm in self.states.values():
+            ensure_fn = getattr(sm, "ensure_req", None)
+            if not callable(ensure_fn):
+                continue
+            handles = ensure_fn(req_id, total_tokens)
+            if getattr(sm, "is_paged", False):
+                if not paged_handles and handles:
+                    paged_handles = handles
+            elif handles and slot_handle == 0:
+                slot_handle = int(handles[0])
+        return slot_handle, paged_handles
 
     def release_req(self, req_id: str) -> None:
-        if req_id in self._req_kda_slot and "kda_state" in self.states:
-            self.states["kda_state"].free([self._req_kda_slot.pop(req_id)])
-        paged_name = self._paged_state_name()
-        if req_id in self._req_paged_pages:
-            pages = self._req_paged_pages.pop(req_id)
-            if paged_name is not None and pages:
-                self.states[paged_name].free(pages)
+        for sm in self.states.values():
+            rel_fn = getattr(sm, "release_req", None)
+            if callable(rel_fn):
+                rel_fn(req_id)
         self._req_seq_len.pop(req_id, None)
+
+    def active_request_handles(self) -> dict[str, dict[str, list[int]]]:
+        """Return currently allocated per-request handles across all StateManagers (empty when all released)."""
+        active: dict[str, dict[str, list[int]]] = {}
+        for name, sm in self.states.items():
+            req_map = getattr(sm, "_req_handles", None)
+            if isinstance(req_map, dict) and req_map:
+                active[name] = {k: list(v) for k, v in req_map.items()}
+        return active
 
     @torch.inference_mode()
     def prefill(self, input_ids: torch.Tensor, req_id: str = "req0") -> torch.Tensor:
@@ -747,6 +742,7 @@ class ModelRunner:
             cu_seqlens=cu_seqlens,
             is_prefill=True,
         )
+        self._prepare_states_for_step({"req_id": req_id, "phase": "prefill", "num_tokens": t_len})
         logits = self.forward_prefill(ids, self.weights, self.states, self.ctx)
         self._req_seq_len[req_id] = t_len
         return logits
@@ -765,9 +761,16 @@ class ModelRunner:
 
         self._capture_max_pages = max_pages
         captured: list[int] = []
-        kda_dummy_slot = (self.states["kda_state"].num_slots - 1) if "kda_state" in self.states else 0
-        paged_name = self._paged_state_name()
-        paged_dummy = (self.states[paged_name].num_pages - 1) if paged_name else 0
+        kda_dummy_slot = 0
+        paged_dummy = 0
+        for sm in self.states.values():
+            dummy_fn = getattr(sm, "capture_dummy_handle", None)
+            if not callable(dummy_fn):
+                continue
+            if getattr(sm, "is_paged", False):
+                paged_dummy = int(dummy_fn())
+            else:
+                kda_dummy_slot = int(dummy_fn())
         page_size = self.cfg.memory.page_size
         vocab_size = self.spec.vocab_size
 
@@ -788,6 +791,9 @@ class ModelRunner:
                 kda_cache_indices=static_kda,
                 is_prefill=False,
             )
+
+            self.ctx.batch_meta = static_meta
+            self._prepare_states_for_step({"phase": "decode", "batch_size": bs, "capturing": True})
 
             def _capture_fn(
                 _ids=static_ids,
@@ -849,6 +855,7 @@ class ModelRunner:
                 buf["cached_num_pages"] = n_pages
             buf["seq_lens"].fill_(new_len)
             buf["kda_cache_indices"].fill_(kda_slot)
+            self._prepare_states_for_step({"req_id": req_id, "phase": "decode", "pos": pos, "new_len": new_len})
             self.cuda_graph.replay_decode(1)
             self._req_seq_len[req_id] = new_len
             return buf["logits"]
@@ -867,6 +874,7 @@ class ModelRunner:
             kda_cache_indices=torch.tensor([kda_slot], dtype=torch.int32, device=self.device),
             is_prefill=False,
         )
+        self._prepare_states_for_step({"req_id": req_id, "phase": "decode", "pos": pos, "new_len": new_len})
         logits = self.forward_decode(ids, self.weights, self.states, self.ctx)
         self._req_seq_len[req_id] = new_len
         return logits

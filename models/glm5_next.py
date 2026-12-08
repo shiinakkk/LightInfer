@@ -248,6 +248,12 @@ def build_glm5_next_spec(cfg: EngineConfig) -> ModelSpec:
             layer_indices=m.dsa_layer_indices,
             supports_prefix_cache=True,
             supports_spec_rollback=True,
+            meta={
+                "rope_dim": m.index_head_dim,
+                "kv_lora_rank": m.kv_lora_rank,
+                "qk_rope_head_dim": m.qk_rope_head_dim,
+                "index_head_dim": m.index_head_dim,
+            },
         ),
         StateSpec(
             name="kda_state",
@@ -255,6 +261,11 @@ def build_glm5_next_spec(cfg: EngineConfig) -> ModelSpec:
             layer_indices=tuple(i for i in range(m.num_hidden_layers) if not m.is_dsa_layer(i)),
             supports_prefix_cache=True,
             supports_spec_rollback=True,
+            meta={
+                "num_heads": m.num_attention_heads,
+                "head_dim": m.kda_head_dim,
+                "short_conv_k": m.short_conv_kernel_size,
+            },
         ),
     ]
 

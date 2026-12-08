@@ -4,7 +4,7 @@ import heapq
 import itertools
 from dataclasses import dataclass, field
 
-from lightinfer.plugins.protocols import StateManager
+from lightinfer.memory.state import StateManager
 
 
 @dataclass

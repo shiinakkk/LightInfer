@@ -320,9 +320,7 @@ def _emit_phase_fn(
         elif op == "rms_norm":
             if node.name == "final_norm":
                 if phase == "prefill":
-                    lines.append(
-                        f"    if not getattr(ctx.batch_meta, 'return_all_logits', False): {in_t} = {in_t}[-1:]"
-                    )
+                    emit(in_t, "_rt.prefill_lm_head_input", in_t, "ctx")
                 if has_mhc:
                     lines.append(f"    {in_t} = {in_t}.sum(dim=1) if {in_t}.ndim == 3 else {in_t}")
             emit(
@@ -480,16 +478,27 @@ def _emit_phase_fn(
             layer = int(node.attrs.get("layer", 0))
             st = node.state_name or "kda_state"
             field = str(node.attrs.get("state_field", "conv_q_buffer"))
-            module_refs.add("_rt")
-            conv_buf = f"states[{st!r}].{field}[_rt.state_slot(states[{st!r}], layer={layer})]"
+            conv_buf = names.auxiliary(node, "conv_buf")
+            conv_idx = names.auxiliary(node, "conv_idx")
+            conv_cu = names.auxiliary(node, "conv_cu")
+            emit(
+                (conv_buf, conv_idx, conv_cu),
+                "_rt.bind_state",
+                f"states[{st!r}]",
+                repr(op),
+                "ctx",
+                f"layer={layer}",
+                phase_arg,
+                f"field={field!r}",
+            )
             emit(
                 out_name,
                 "lightops.ops.causal_conv1d_prefill",
                 in_t,
                 _weight(node.weights[0]),
                 f"conv_state={conv_buf}",
-                "cache_indices=ctx.batch_meta.kda_cache_indices",
-                "cu_seqlens=ctx.batch_meta.cu_seqlens",
+                f"cache_indices={conv_idx}",
+                f"cu_seqlens={conv_cu}",
                 f"apply_silu={bool(node.attrs.get('apply_silu', True))}",
                 phase_arg,
                 label=node.name,
@@ -499,15 +508,25 @@ def _emit_phase_fn(
             layer = int(node.attrs.get("layer", 0))
             st = node.state_name or "kda_state"
             field = str(node.attrs.get("state_field", "conv_q_buffer"))
-            module_refs.add("_rt")
-            conv_buf = f"states[{st!r}].{field}[_rt.state_slot(states[{st!r}], layer={layer})]"
+            conv_buf = names.auxiliary(node, "conv_buf")
+            conv_idx = names.auxiliary(node, "conv_idx")
+            emit(
+                (conv_buf, conv_idx),
+                "_rt.bind_state",
+                f"states[{st!r}]",
+                repr(op),
+                "ctx",
+                f"layer={layer}",
+                phase_arg,
+                f"field={field!r}",
+            )
             emit(
                 out_name,
                 "lightops.ops.causal_conv1d_update",
                 in_t,
                 conv_buf,
                 _weight(node.weights[0]),
-                "ctx.batch_meta.kda_cache_indices",
+                conv_idx,
                 f"apply_silu={bool(node.attrs.get('apply_silu', True))}",
                 phase_arg,
                 label=node.name,
@@ -515,17 +534,29 @@ def _emit_phase_fn(
 
         elif op in ("kda_chunk_prefill", "kda_recurrent_decode", "kda_replayssm_verify"):
             if node.attrs.get("minimal"):
-                emit(out_name, f"lightops.ops.{op}", in_t, f"state=states[{node.state_name!r}]", phase_arg, label=node.name)
+                st_var = names.auxiliary(node, "state_view")
+                layer_kw = (f"layer={int(node.attrs['layer'])}",) if "layer" in node.attrs else ("layer=None",)
+                emit(st_var, "_rt.bind_state", f"states[{node.state_name!r}]", repr(op), "ctx", *layer_kw, phase_arg)
+                emit(out_name, f"lightops.ops.{op}", in_t, f"state={st_var}", phase_arg, label=node.name)
             else:
                 layer = int(node.attrs.get("layer", 0))
                 st = node.state_name or "kda_state"
                 q_c, k_c, v_c, a_in, b_in = inputs[:5]
                 a_log_w, dt_bias_w = node.weights[0], node.weights[1]
-                module_refs.add("_rt")
-                ssm_buf = f"states[{st!r}].ssm_buffer[_rt.state_slot(states[{st!r}], layer={layer})]"
+                ssm_buf = names.auxiliary(node, "ssm_buf")
+                ssm_idx = names.auxiliary(node, "ssm_idx")
                 h_expr = f"{_weight(a_log_w)}.shape[0]"
                 d_expr = f"{q_c}.shape[-1] // {h_expr}"
                 if op == "kda_chunk_prefill":
+                    emit(
+                        (ssm_buf, ssm_idx),
+                        "_rt.bind_state",
+                        f"states[{st!r}]",
+                        repr(op),
+                        "ctx",
+                        f"layer={layer}",
+                        phase_arg,
+                    )
                     emit(
                         out_name,
                         "lightops.ops.kda_chunk_prefill",
@@ -537,12 +568,22 @@ def _emit_phase_fn(
                         _weight(a_log_w),
                         f"{_weight(dt_bias_w)}.view({h_expr}, {d_expr})",
                         ssm_buf,
-                        "int(ctx.batch_meta.kda_cache_indices[0].item())",
+                        ssm_idx,
                         phase_arg,
                         label=node.name,
                     )
                 elif op == "kda_replayssm_verify":
-                    b_expr = "ctx.batch_meta.kda_cache_indices.shape[0]"
+                    ssm_acc = names.auxiliary(node, "ssm_acc")
+                    emit(
+                        (ssm_buf, ssm_idx, ssm_acc),
+                        "_rt.bind_state",
+                        f"states[{st!r}]",
+                        repr(op),
+                        "ctx",
+                        f"layer={layer}",
+                        phase_arg,
+                    )
+                    b_expr = f"{ssm_idx}.shape[0]"
                     s_expr = f"({q_c}.shape[0] // {b_expr})"
                     emit(
                         out_name,
@@ -555,13 +596,22 @@ def _emit_phase_fn(
                         _weight(a_log_w),
                         f"{_weight(dt_bias_w)}.view({h_expr}, {d_expr})",
                         ssm_buf,
-                        "ctx.batch_meta.kda_cache_indices",
-                        "accept_lens=ctx.batch_meta.accept_lens",
+                        ssm_idx,
+                        f"accept_lens={ssm_acc}",
                         phase_arg,
                         label=node.name,
                     )
                     lines.append(f"    {out_name} = {out_name}.view({q_c}.shape[0], {h_expr}, {d_expr})")
                 else:
+                    emit(
+                        (ssm_buf, ssm_idx),
+                        "_rt.bind_state",
+                        f"states[{st!r}]",
+                        repr(op),
+                        "ctx",
+                        f"layer={layer}",
+                        phase_arg,
+                    )
                     emit(
                         out_name,
                         "lightops.ops.kda_recurrent_decode",
@@ -573,7 +623,7 @@ def _emit_phase_fn(
                         _weight(a_log_w),
                         f"{_weight(dt_bias_w)}.view({h_expr}, {d_expr})",
                         ssm_buf,
-                        "ctx.batch_meta.kda_cache_indices",
+                        ssm_idx,
                         phase_arg,
                         label=node.name,
                     )
@@ -587,8 +637,18 @@ def _emit_phase_fn(
             idx_h = int(node.attrs.get("index_n_heads", 32))
             idx_d = int(node.attrs.get("index_head_dim", 128))
             q_idx_in, k_idx_in, kv_c_in = inputs[:3]
-            module_refs.add("_rt")
-            slot_expr = f"_rt.state_slot(states[{st!r}], layer={layer})"
+            idx_buf = names.auxiliary(node, "indexer_buf")
+            kv_slots = names.auxiliary(node, "kv_slots")
+            kv_buf = names.auxiliary(node, "kv_buf")
+            emit(
+                (idx_buf, kv_slots, kv_buf),
+                "_rt.bind_state",
+                f"states[{st!r}]",
+                repr(op),
+                "ctx",
+                f"layer={layer}",
+                phase_arg,
+            )
             emit(
                 out_name,
                 "lightops.ops.indexer_rope_write_paged_kv",
@@ -597,10 +657,10 @@ def _emit_phase_fn(
                 "ctx.rope_cos",
                 "ctx.rope_sin",
                 "ctx.batch_meta.positions",
-                f"states[{st!r}].indexer_buffer[{slot_expr}]",
-                "ctx.batch_meta.slot_mapping",
+                idx_buf,
+                kv_slots,
                 f"kv_latent={kv_c_in}",
-                f"kv_cache=states[{st!r}].kv_buffer[{slot_expr}]",
+                f"kv_cache={kv_buf}",
                 f"interleaved={bool(node.attrs.get('interleaved', True))}",
                 phase_arg,
                 label=node.name,
@@ -610,16 +670,24 @@ def _emit_phase_fn(
             layer = int(node.attrs.get("layer", 0))
             st = node.state_name or "dsa_kv"
             q_rot_in, idx_w_in = inputs[0], inputs[1]
-            module_refs.add("_rt")
-            slot_expr = f"_rt.state_slot(states[{st!r}], layer={layer})"
+            idx_buf = names.auxiliary(node, "indexer_buf")
             bt_var = names.auxiliary(node, "block_table")
             sl_var = names.auxiliary(node, "seq_lens")
-            emit((bt_var, sl_var), "_rt.dsa_block_table_and_seqlens", "ctx", f"{q_rot_in}.shape[0]", phase_arg)
+            emit(
+                (idx_buf, bt_var, sl_var),
+                "_rt.bind_state",
+                f"states[{st!r}]",
+                repr(op),
+                "ctx",
+                f"layer={layer}",
+                phase_arg,
+                f"t_len={q_rot_in}.shape[0]",
+            )
             emit(
                 out_name,
                 "lightops.ops.dsa_indexer_topk",
                 q_rot_in,
-                f"states[{st!r}].indexer_buffer[{slot_expr}]",
+                idx_buf,
                 idx_w_in,
                 bt_var,
                 sl_var,
@@ -648,19 +716,30 @@ def _emit_phase_fn(
 
         elif op in ("dsa_sparse_mla_prefill", "dsa_sparse_mla_decode"):
             if node.attrs.get("minimal"):
-                emit(out_name, f"lightops.ops.{op}", in_t, f"state=states[{node.state_name!r}]", phase_arg, label=node.name)
+                st_var = names.auxiliary(node, "state_view")
+                layer_kw = (f"layer={int(node.attrs['layer'])}",) if "layer" in node.attrs else ("layer=None",)
+                emit(st_var, "_rt.bind_state", f"states[{node.state_name!r}]", repr(op), "ctx", *layer_kw, phase_arg)
+                emit(out_name, f"lightops.ops.{op}", in_t, f"state={st_var}", phase_arg, label=node.name)
             else:
                 layer = int(node.attrs.get("layer", 0))
                 st = node.state_name or "dsa_kv"
                 q_abs_in, topk_in = inputs[0], inputs[1]
                 qk_dim = int(node.attrs.get("qk_dim", 256))
-                module_refs.add("_rt")
-                slot_expr = f"_rt.state_slot(states[{st!r}], layer={layer})"
+                kv_buf = names.auxiliary(node, "kv_buf")
+                emit(
+                    kv_buf,
+                    "_rt.bind_state",
+                    f"states[{st!r}]",
+                    repr(op),
+                    "ctx",
+                    f"layer={layer}",
+                    phase_arg,
+                )
                 emit(
                     out_name,
                     f"lightops.ops.{op}",
                     q_abs_in,
-                    f"states[{st!r}].kv_buffer[{slot_expr}]",
+                    kv_buf,
                     topk_in,
                     f"sm_scale=_rt.inv_sqrt({qk_dim})",
                     "workspace=ctx.workspace",
@@ -676,8 +755,20 @@ def _emit_phase_fn(
             st = node.state_name or "kv_cache"
             q_in, k_in, v_in = inputs[0], inputs[1], inputs[2]
             head_dim = int(node.attrs.get("head_dim", 64))
-            module_refs.add("_rt")
-            slot_expr = f"_rt.state_slot(states[{st!r}], layer={layer})"
+            k_buf = names.auxiliary(node, "k_buf")
+            v_buf = names.auxiliary(node, "v_buf")
+            kv_slots = names.auxiliary(node, "kv_slots")
+            bt_var = names.auxiliary(node, "block_table")
+            sl_var = names.auxiliary(node, "seq_lens")
+            emit(
+                (k_buf, v_buf, kv_slots, bt_var, sl_var),
+                "_rt.bind_state",
+                f"states[{st!r}]",
+                repr(op),
+                "ctx",
+                f"layer={layer}",
+                phase_arg,
+            )
             emit(
                 out_name,
                 "lightops.ops.gqa_attention",
@@ -687,11 +778,11 @@ def _emit_phase_fn(
                 "ctx.rope_cos",
                 "ctx.rope_sin",
                 "ctx.batch_meta.positions",
-                f"states[{st!r}].k_buffer[{slot_expr}]",
-                f"states[{st!r}].v_buffer[{slot_expr}]",
-                "ctx.batch_meta.slot_mapping",
-                "ctx.batch_meta.block_table",
-                "ctx.batch_meta.seq_lens",
+                k_buf,
+                v_buf,
+                kv_slots,
+                bt_var,
+                sl_var,
                 f"interleaved_rope={bool(node.attrs.get('interleaved_rope', False))}",
                 phase_arg,
                 label=node.name,
@@ -879,7 +970,21 @@ def _emit_phase_fn(
                 fp8_twin.pop(in_t, None)
 
         else:
-            state = (f"state=states[{node.state_name!r}]",) if node.state_name else ()
+            if node.state_name:
+                st_var = names.auxiliary(node, "state_view")
+                layer_kw = (f"layer={int(node.attrs['layer'])}",) if "layer" in node.attrs else ("layer=None",)
+                emit(
+                    st_var,
+                    "_rt.bind_state",
+                    f"states[{node.state_name!r}]",
+                    repr(op),
+                    "ctx",
+                    *layer_kw,
+                    phase_arg,
+                )
+                state = (f"state={st_var}",)
+            else:
+                state = ()
             emit(outputs, f"lightops.ops.{op}", *inputs, *state, phase_arg, label=node.name)
 
         if emit_probes and node.outputs:
