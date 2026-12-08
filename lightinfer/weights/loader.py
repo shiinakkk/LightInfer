@@ -222,11 +222,26 @@ def _pack_fused_weights(store: WeightStore, cfg: EngineConfig, num_layers: int) 
             )
 
 
+def _iter_dedup_weights(
+    spec: ModelSpec,
+    companion_specs: tuple[ModelSpec, ...] = (),
+) -> list[Any]:
+    out: list[Any] = []
+    seen: set[str] = set()
+    for cur in (spec, *companion_specs):
+        for ws in cur.weights:
+            if ws.key not in seen:
+                seen.add(ws.key)
+                out.append(ws)
+    return out
+
+
 def load_safetensors_weights(
     model_dir: str | Path,
     spec: ModelSpec,
     cfg: EngineConfig,
     *,
+    companion_specs: tuple[ModelSpec, ...] = (),
     device: torch.device | str = "cuda:0",
     tp_rank: int = 0,
     tp_size: int | None = None,
@@ -254,11 +269,11 @@ def load_safetensors_weights(
     # Build lookup from WeightSpec -> shard mode
     shard_by_key: dict[str, str] = {}
     needed_keys: set[str] = set()
-    for ws in spec.weights:
-        # Filter layers beyond max_layers
-        if ".layers." in ws.key:
+    for ws in _iter_dedup_weights(spec, companion_specs):
+        # Filter layers beyond explicit max_layers only (preserve MTP layers like layers.45)
+        if max_layers is not None and ".layers." in ws.key:
             layer_idx = int(ws.key.split(".layers.")[1].split(".")[0])
-            if layer_idx >= num_layers:
+            if layer_idx >= max_layers:
                 continue
         mode = _infer_extra_shard_mode(ws.key, tp) or resolve_weight_shard(ws.role, cfg)
         shard_by_key[ws.key] = mode
@@ -304,6 +319,7 @@ def load_dummy_weights(
     spec: ModelSpec,
     cfg: EngineConfig,
     *,
+    companion_specs: tuple[ModelSpec, ...] = (),
     device: torch.device | str = "cpu",
     tp_rank: int = 0,
     tp_size: int | None = None,
@@ -323,10 +339,10 @@ def load_dummy_weights(
         "fp8_e4m3": torch.float8_e4m3fn,
     }
     store = WeightStore()
-    for ws in spec.weights:
-        if ".layers." in ws.key:
+    for ws in _iter_dedup_weights(spec, companion_specs):
+        if max_layers is not None and ".layers." in ws.key:
             layer_idx = int(ws.key.split(".layers.")[1].split(".")[0])
-            if layer_idx >= num_layers:
+            if layer_idx >= max_layers:
                 continue
         mode = _infer_extra_shard_mode(ws.key, tp) or resolve_weight_shard(ws.role, cfg)
         shape = list(ws.shape)

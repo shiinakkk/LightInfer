@@ -897,3 +897,135 @@ def test_lightcompiler_and_models_have_zero_lightinfer_imports(tmp_path: Path) -
     for phase_fn in ("forward_prefill", "forward_decode", "forward_verify"):
         assert any(isinstance(n, ast.For) for n in ast.walk(fn_defs[phase_fn]))
 
+
+def test_colocated_glm5_next_mtp_draft_model_compiles_and_runs_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draft model (`glm5_next_mtp`) co-located in `models/glm5_next.py`:
+    1. Auto-linked from main spec via `draft_model_type` & `build_draft_model_spec`.
+    2. Combined 0-GPU verification validates backbone + MTP (1760 Layer-45 keys, deduplicating shared weights).
+    3. Automatically inherits TP=4 AllReduce, SymmOutput, DualStream, FP8 Norm, and MoE combine fusions.
+    4. Multi-input `(input_ids, hidden_states)` -> multi-output `(logits, next_hidden)` executes prefill + 3-step rollout."""
+    from lightcompiler import build_draft_model_spec
+    from lightinfer.memory import DSAKVStateManager
+    from lightinfer.runtime.context import BatchMeta, ExecContext
+    from lightinfer.weights.loader import load_dummy_weights
+
+    monkeypatch.setenv("LIGHTOPS_FORCE_BACKEND", "reference")
+
+    # 1. Full GLM-5.3-Flash TP=4: combined verification & automatic compiler pass inheritance
+    full_cfg = EngineConfig(model=GLM5NextConfig(), parallel=ParallelConfig(tp_size=4))
+    main_spec = build_model_spec(full_cfg)
+    draft_spec = build_draft_model_spec(full_cfg, main_spec)
+    assert main_spec.draft_model_type == "glm5_next_mtp"
+    assert draft_spec is not None and draft_spec.model_type == "glm5_next_mtp"
+
+    # Count Layer-45 exclusive keys (weight + fp8 scale_inv): exact 1760 keys matching real checkpoint
+    l45_keys = {w.key for w in draft_spec.weights if ".layers.45." in w.key} | {
+        w.scale_key for w in draft_spec.weights if w.scale_key and ".layers.45." in w.scale_key
+    }
+    assert len(l45_keys) == 1760
+
+    combined_rep = verify_model_spec(main_spec, full_cfg, companion_specs=(draft_spec,))
+    assert combined_rep.ok, combined_rep.errors
+
+    draft_tp4 = compile_model_spec(draft_spec, full_cfg)
+    assert set(draft_tp4.phase_graphs.keys()) == {"prefill", "decode"}
+    src = draft_tp4.forward_source
+    assert "def forward_decode(input_ids, hidden_states, weights, states, ctx):" in src
+    assert "def forward_prefill(input_ids, hidden_states, weights, states, ctx):" in src
+    assert "def forward_verify(" not in src
+    assert "_rt.concat_last(" in src
+    assert "fused_rms_norm_fp8_quant" in src
+    assert "moe_fp8_w2_combine" in src
+    assert "shared_out=" in src
+    assert "enter_aux_stream" in src
+    assert "symmetric_output_view" in src
+    assert "tp_allreduce" in src
+    assert "states['mtp_dsa_kv']" in src
+
+    # 2. Tiny TP=1 end-to-end execution sharing ONE WeightStore with main backbone
+    tiny_cfg = _tiny_glm_config(tp_size=1)
+    tiny_main = build_model_spec(tiny_cfg)
+    tiny_draft = build_draft_model_spec(tiny_cfg, tiny_main)
+    assert tiny_draft is not None
+
+    # Load main + draft weights into one deduplicated shared WeightStore
+    weights = load_dummy_weights(tiny_main, tiny_cfg, companion_specs=(tiny_draft,), device="cpu")
+
+    draft_art = compile_model_spec(tiny_draft, tiny_cfg)
+    draft_mod = draft_art.compile_module()
+
+    mtp_st = tiny_draft.states[0]
+    mtp_kv = DSAKVStateManager(
+        num_dsa_layers=len(mtp_st.layer_indices),
+        num_pages=16,
+        page_size=tiny_cfg.memory.page_size,
+        kv_lora_rank=int(mtp_st.meta["kv_lora_rank"]),
+        qk_rope_head_dim=int(mtp_st.meta["qk_rope_head_dim"]),
+        index_head_dim=int(mtp_st.meta["index_head_dim"]),
+        kv_dtype=torch.bfloat16,
+        indexer_dtype=torch.bfloat16,
+        layer_indices=mtp_st.layer_indices,
+        device="cpu",
+        allocate_tensors=True,
+    )
+    states = {"mtp_dsa_kv": mtp_kv}
+    rope_dim = int(mtp_st.meta["rope_dim"])
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim))
+    pos_all = torch.arange(16, dtype=torch.float32)
+    freqs = torch.outer(pos_all, inv_freq)
+    cos_table, sin_table = freqs.cos().to(torch.bfloat16), freqs.sin().to(torch.bfloat16)
+
+    # Prefill step: returns sliced logits [1, V] while preserving full [T, H] next_hidden!
+    T = 4
+    H = tiny_cfg.model.hidden_size
+    V = tiny_cfg.model.vocab_size
+    pages = mtp_kv.ensure_req("r0", T)
+    page_size = tiny_cfg.memory.page_size
+    slots_p = torch.tensor(
+        [pages[p // page_size] * page_size + (p % page_size) for p in range(T)],
+        dtype=torch.int64,
+    )
+    ctx = ExecContext.create(device="cpu", workspace_bytes=2 * 1024 * 1024)
+    ctx.rope_cos = cos_table
+    ctx.rope_sin = sin_table
+    ctx.batch_meta = BatchMeta(
+        positions=torch.arange(T, dtype=torch.int64),
+        slot_mapping=slots_p,
+        block_table=torch.tensor([pages], dtype=torch.int32),
+        seq_lens=torch.tensor([T], dtype=torch.int32),
+        kda_cache_indices=torch.zeros((1,), dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, T], dtype=torch.int32),
+        is_prefill=True,
+    )
+    mtp_kv.prepare_step("prefill", ctx)
+    prompt_ids = torch.tensor([1, 5, 9, 17], dtype=torch.long)
+    target_h = torch.randn((T, H), dtype=torch.bfloat16) * 0.1
+    logits_p, hidden_p = draft_mod.forward_prefill(prompt_ids, target_h, weights, states, ctx)
+    assert logits_p.shape == (1, V)
+    assert hidden_p.shape == (T, H)
+    assert torch.isfinite(logits_p).all() and torch.isfinite(hidden_p).all()
+
+    # 3-step autoregressive MTP draft rollout feeding `next_hidden` from step k to step k+1
+    cur_tok = torch.argmax(logits_p, dim=-1).to(torch.long)
+    cur_h = hidden_p[-1:]
+    for step in range(3):
+        pos = T + step
+        pages = mtp_kv.ensure_req("r0", pos + 1)
+        slot = pages[pos // page_size] * page_size + (pos % page_size)
+        ctx.batch_meta = BatchMeta(
+            positions=torch.tensor([pos], dtype=torch.int64),
+            slot_mapping=torch.tensor([slot], dtype=torch.int64),
+            block_table=torch.tensor([pages], dtype=torch.int32),
+            seq_lens=torch.tensor([pos + 1], dtype=torch.int32),
+            kda_cache_indices=torch.zeros((1,), dtype=torch.int32),
+            is_prefill=False,
+        )
+        mtp_kv.prepare_step("decode", ctx)
+        logits_d, cur_h = draft_mod.forward_decode(cur_tok, cur_h, weights, states, ctx)
+        assert logits_d.shape == (1, V) and cur_h.shape == (1, H)
+        assert torch.isfinite(logits_d).all() and torch.isfinite(cur_h).all()
+        cur_tok = torch.argmax(logits_d, dim=-1).to(torch.long)
+
+

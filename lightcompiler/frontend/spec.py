@@ -58,6 +58,10 @@ class ModelSpec:
     vocab_size: int
     weights: list[WeightSpec] = field(default_factory=list)
     states: list[StateSpec] = field(default_factory=list)
+    # Optional companion draft model_type (e.g. "glm5_next_mtp" for co-located MTP / EAGLE draft)
+    draft_model_type: str | None = None
+    # Execution phases compiled for this model (e.g. ("prefill", "decode") for MTP draft heads)
+    phases: tuple[str, ...] = ("prefill", "decode", "verify")
     # Builder callback emitting the MacroGraph for compiler lowering & codegen
     build_graph: Callable[[CompileConfig], object] | None = None
 
@@ -95,15 +99,26 @@ def register_model_spec(
     return decorator
 
 
-def build_model_spec(cfg: CompileConfig) -> ModelSpec:
-    model_type = cfg.model.model_type
-    if model_type not in _SPEC_REGISTRY:
+def build_model_spec(cfg: CompileConfig, *, model_type: str | None = None) -> ModelSpec:
+    resolved_type = model_type or cfg.model.model_type
+    if resolved_type not in _SPEC_REGISTRY:
         discover_builtin_models()
-    if model_type not in _SPEC_REGISTRY:
+    if resolved_type not in _SPEC_REGISTRY:
         raise KeyError(
-            f"ModelSpec '{model_type}' is not registered (available: {sorted(_SPEC_REGISTRY)})"
+            f"ModelSpec '{resolved_type}' is not registered (available: {sorted(_SPEC_REGISTRY)})"
         )
-    return _SPEC_REGISTRY[model_type](cfg)
+    return _SPEC_REGISTRY[resolved_type](cfg)
+
+
+def build_draft_model_spec(
+    cfg: CompileConfig,
+    main_spec: ModelSpec | None = None,
+) -> ModelSpec | None:
+    """Build the companion draft ModelSpec declared by `main_spec.draft_model_type`, if any."""
+    spec = main_spec or build_model_spec(cfg)
+    if not spec.draft_model_type:
+        return None
+    return build_model_spec(cfg, model_type=spec.draft_model_type)
 
 
 def list_model_specs() -> list[str]:

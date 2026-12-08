@@ -105,8 +105,11 @@ def _emit_phase_fn(
     unroll_layers: bool,
     module_refs: set[str],
 ) -> str:
+    input_args = [t.name for t in phase_graph.inputs] or ["input_ids"]
+    first_input_arg = input_args[0]
+    fn_sig = ", ".join([*input_args, "weights", "states", "ctx"])
     lines = [
-        f"def forward_{phase}(input_ids, weights, states, ctx):",
+        f"def forward_{phase}({fn_sig}):",
         f'    """Auto-generated LightOps forward for {phase_graph.model_type} ({phase})."""',
     ]
     has_mhc = any(
@@ -120,6 +123,7 @@ def _emit_phase_fn(
     )
     names = ForwardNames(phase_graph)
     graph = names.for_emission(phase_graph)
+    output_names = {t.name for t in graph.outputs}
     sections: list[tuple[str, int]] = []
     previous_section = None
     phase_arg = f"phase={phase!r}"
@@ -313,15 +317,19 @@ def _emit_phase_fn(
             probe_value = next_norm_var
 
         elif op == "rms_norm":
+            norm_in = in_t
             if node.name == "final_norm":
                 if phase == "prefill":
-                    emit(in_t, "_rt.prefill_lm_head_input", in_t, "ctx")
+                    norm_in = names.fresh("lm_head_in") if in_t in output_names else in_t
+                    emit(norm_in, "_rt.prefill_lm_head_input", in_t, "ctx")
                 if has_mhc:
-                    lines.append(f"    {in_t} = {in_t}.sum(dim=1) if {in_t}.ndim == 3 else {in_t}")
+                    if norm_in == in_t and in_t in output_names:
+                        norm_in = names.fresh("mhc_collapsed")
+                    lines.append(f"    {norm_in} = {norm_in}.sum(dim=1) if {norm_in}.ndim == 3 else {norm_in}")
             emit(
                 out_name,
                 "lightops.ops.rms_norm",
-                in_t,
+                norm_in,
                 _weight(node.weights[0]),
                 f"eps={float(node.attrs.get('eps', 1e-5))}",
                 phase_arg,
@@ -846,10 +854,10 @@ def _emit_phase_fn(
                 module_refs.add("_rt")
                 scale_expr = (
                     f"_rt.select_moe_scale({_weight(raw_s)}, weights.get({packed_s!r}), "
-                    f"num_tokens=input_ids.shape[0], topk={int(node.attrs.get('topk', 8))}, num_experts={n_exp})"
+                    f"num_tokens={first_input_arg}.shape[0], topk={int(node.attrs.get('topk', 8))}, num_experts={n_exp})"
                 )
                 exp_m_expr = (
-                    f"_rt.moe_expected_m(input_ids.shape[0], {int(node.attrs.get('topk', 8))}, {n_exp})"
+                    f"_rt.moe_expected_m({first_input_arg}.shape[0], {int(node.attrs.get('topk', 8))}, {n_exp})"
                 )
                 emit(
                     out_name,

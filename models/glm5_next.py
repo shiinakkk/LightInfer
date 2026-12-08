@@ -19,6 +19,7 @@ from lightcompiler.ir import MacroGraph, SymbolicTensor
 
 
 @register_model_config("glm5_next")
+@register_model_config("glm5_next_mtp")
 @dataclass
 class GLM5NextConfig(ModelConfig):
     """Architecture config for GLM-5.3-Flash (glm5_next, 320B-A18B FP8)."""
@@ -240,6 +241,48 @@ def _build_glm5_next_graph(cfg: CompileConfig) -> MacroGraph:
     return g
 
 
+def _append_dsa_weights(weights: list[WeightSpec], p: str, m: GLM5NextConfig) -> None:
+    weights.extend(
+        [
+            _fp8(f"{p}.self_attn.q_a_proj.weight", (m.q_lora_rank, m.hidden_size)),
+            _bf16(f"{p}.self_attn.q_a_layernorm.weight", (m.q_lora_rank,)),
+            _fp8(f"{p}.self_attn.q_b_proj.weight", (m.num_attention_heads * m.qk_nope_head_dim, m.q_lora_rank), role="attn_col"),
+            _fp8(f"{p}.self_attn.kv_a_proj_with_mqa.weight", (m.kv_lora_rank, m.hidden_size)),
+            _bf16(f"{p}.self_attn.kv_a_layernorm.weight", (m.kv_lora_rank,)),
+            _bf16(f"{p}.self_attn.kv_b_proj.weight", (m.num_attention_heads * (m.qk_nope_head_dim + m.v_head_dim), m.kv_lora_rank), role="attn_col"),
+            _fp8(f"{p}.self_attn.o_proj.weight", (m.hidden_size, m.num_attention_heads * m.v_head_dim), role="attn_row"),
+            # DSA Indexer (BF16)
+            _bf16(f"{p}.self_attn.indexer.wq_b.weight", (m.index_n_heads * m.index_head_dim, m.q_lora_rank)),
+            _bf16(f"{p}.self_attn.indexer.wk.weight", (m.index_head_dim, m.hidden_size)),
+            _bf16(f"{p}.self_attn.indexer.k_norm.weight", (m.index_head_dim,)),
+            _bf16(f"{p}.self_attn.indexer.k_norm.bias", (m.index_head_dim,)),
+            _bf16(f"{p}.self_attn.indexer.weights_proj.weight", (m.index_n_heads, m.hidden_size)),
+            _bf16(f"{p}.self_attn.indexer.index_kpool_compress_ape", (m.index_kpool, m.index_head_dim)),
+            _bf16(f"{p}.self_attn.indexer.index_kpool_compress_gate", (m.index_head_dim, m.hidden_size)),
+        ]
+    )
+
+
+def _append_moe_weights(weights: list[WeightSpec], p: str, layer: int, m: GLM5NextConfig) -> None:
+    weights.extend(
+        [
+            _bf16(f"{p}.mlp.gate.weight", (m.n_routed_experts, m.hidden_size)),
+            _fp32(f"{p}.mlp.gate.e_score_correction_bias", (m.n_routed_experts,)),
+            _fp8(f"{p}.mlp.shared_experts.gate_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="dense_col", pack_group="shared_w13"),
+            _fp8(f"{p}.mlp.shared_experts.up_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="dense_col", pack_group="shared_w13"),
+            _fp8(f"{p}.mlp.shared_experts.down_proj.weight", (m.hidden_size, m.moe_intermediate_size), role="dense_row"),
+        ]
+    )
+    for e in range(m.n_routed_experts):
+        weights.extend(
+            [
+                _fp8(f"{p}.mlp.experts.{e}.gate_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="moe_expert_col", pack_group=f"l{layer}_w13"),
+                _fp8(f"{p}.mlp.experts.{e}.up_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="moe_expert_col", pack_group=f"l{layer}_w13"),
+                _fp8(f"{p}.mlp.experts.{e}.down_proj.weight", (m.hidden_size, m.moe_intermediate_size), role="moe_expert_row"),
+            ]
+        )
+
+
 @register_model_spec("glm5_next")
 def build_glm5_next_spec(cfg: CompileConfig) -> ModelSpec:
     m = _require_glm5_config(cfg)
@@ -260,25 +303,7 @@ def build_glm5_next_spec(cfg: CompileConfig) -> ModelSpec:
         weights.append(_bf16(f"{p}.post_attention_layernorm.weight", (m.hidden_size,)))
 
         if m.is_dsa_layer(layer):
-            weights.extend(
-                [
-                    _fp8(f"{p}.self_attn.q_a_proj.weight", (m.q_lora_rank, m.hidden_size)),
-                    _bf16(f"{p}.self_attn.q_a_layernorm.weight", (m.q_lora_rank,)),
-                    _fp8(f"{p}.self_attn.q_b_proj.weight", (m.num_attention_heads * m.qk_nope_head_dim, m.q_lora_rank), role="attn_col"),
-                    _fp8(f"{p}.self_attn.kv_a_proj_with_mqa.weight", (m.kv_lora_rank, m.hidden_size)),
-                    _bf16(f"{p}.self_attn.kv_a_layernorm.weight", (m.kv_lora_rank,)),
-                    _bf16(f"{p}.self_attn.kv_b_proj.weight", (m.num_attention_heads * (m.qk_nope_head_dim + m.v_head_dim), m.kv_lora_rank), role="attn_col"),
-                    _fp8(f"{p}.self_attn.o_proj.weight", (m.hidden_size, m.num_attention_heads * m.v_head_dim), role="attn_row"),
-                    # DSA Indexer (BF16)
-                    _bf16(f"{p}.self_attn.indexer.wq_b.weight", (m.index_n_heads * m.index_head_dim, m.q_lora_rank)),
-                    _bf16(f"{p}.self_attn.indexer.wk.weight", (m.index_head_dim, m.hidden_size)),
-                    _bf16(f"{p}.self_attn.indexer.k_norm.weight", (m.index_head_dim,)),
-                    _bf16(f"{p}.self_attn.indexer.k_norm.bias", (m.index_head_dim,)),
-                    _bf16(f"{p}.self_attn.indexer.weights_proj.weight", (m.index_n_heads, m.hidden_size)),
-                    _bf16(f"{p}.self_attn.indexer.index_kpool_compress_ape", (m.index_kpool, m.index_head_dim)),
-                    _bf16(f"{p}.self_attn.indexer.index_kpool_compress_gate", (m.index_head_dim, m.hidden_size)),
-                ]
-            )
+            _append_dsa_weights(weights, p, m)
         else:
             # KDA (34 layers, all projections BF16)
             kda_dim = m.num_attention_heads * m.kda_head_dim
@@ -303,23 +328,7 @@ def build_glm5_next_spec(cfg: CompileConfig) -> ModelSpec:
             )
 
         if m.is_moe_layer(layer):
-            weights.extend(
-                [
-                    _bf16(f"{p}.mlp.gate.weight", (m.n_routed_experts, m.hidden_size)),
-                    _fp32(f"{p}.mlp.gate.e_score_correction_bias", (m.n_routed_experts,)),
-                    _fp8(f"{p}.mlp.shared_experts.gate_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="dense_col", pack_group="shared_w13"),
-                    _fp8(f"{p}.mlp.shared_experts.up_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="dense_col", pack_group="shared_w13"),
-                    _fp8(f"{p}.mlp.shared_experts.down_proj.weight", (m.hidden_size, m.moe_intermediate_size), role="dense_row"),
-                ]
-            )
-            for e in range(m.n_routed_experts):
-                weights.extend(
-                    [
-                        _fp8(f"{p}.mlp.experts.{e}.gate_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="moe_expert_col", pack_group=f"l{layer}_w13"),
-                        _fp8(f"{p}.mlp.experts.{e}.up_proj.weight", (m.moe_intermediate_size, m.hidden_size), role="moe_expert_col", pack_group=f"l{layer}_w13"),
-                        _fp8(f"{p}.mlp.experts.{e}.down_proj.weight", (m.hidden_size, m.moe_intermediate_size), role="moe_expert_row"),
-                    ]
-                )
+            _append_moe_weights(weights, p, layer, m)
         else:
             weights.extend(
                 [
@@ -364,5 +373,177 @@ def build_glm5_next_spec(cfg: CompileConfig) -> ModelSpec:
         vocab_size=m.vocab_size,
         weights=weights,
         states=states,
+        draft_model_type="glm5_next_mtp" if m.num_nextn_predict_layers > 0 else None,
         build_graph=_build_glm5_next_graph,
+    )
+
+
+# ==============================================================================
+# Co-located Companion Draft Model: GLM-5.3-Flash MTP (Layer 45)
+# ==============================================================================
+
+
+def _build_glm5_next_mtp_graph(cfg: CompileConfig) -> MacroGraph:
+    """Declarative MacroGraph for GLM-5.3-Flash MTP draft head (layers.{num_hidden_layers}).
+
+    Inputs:  (input_ids: [T], hidden_states: [T, H])
+    Outputs: (logits: [T, V], next_hidden: [T, H]) — fed back across multi-step MTP rollouts.
+    """
+    m = _require_glm5_config(cfg)
+    mtp_layer = m.num_hidden_layers
+    p = f"model.language_model.layers.{mtp_layer}"
+
+    g = MacroGraph(model_type="glm5_next_mtp", hidden_size=m.hidden_size, vocab_size=m.vocab_size)
+    tokens = g.add_input("input_ids", ("T",), "int64")
+    hidden_states = g.add_input("hidden_states", ("T", m.hidden_size), "bf16")
+
+    with g.scope("mtp_embed"):
+        e = g.embedding(tokens, "model.language_model.embed_tokens.weight", result_name="token_embeddings")
+        e_norm = g.rms_norm(e, f"{p}.enorm.weight", eps=m.rms_norm_eps, name="mtp_enorm", result_name="e_norm")
+        h_norm = g.rms_norm(
+            hidden_states, f"{p}.hnorm.weight", eps=m.rms_norm_eps, name="mtp_hnorm", result_name="h_norm"
+        )
+        eh = g.op(
+            "concat_last",
+            e_norm,
+            h_norm,
+            name="mtp_eh_concat",
+            out_shape=("T", 2 * m.hidden_size),
+            out_dtype="bf16",
+            result_name="eh_concat",
+        )
+        x = g.linear(
+            eh,
+            f"{p}.eh_proj.weight",
+            out_dim=m.hidden_size,
+            role="replicated",
+            weight_quant="bf16",
+            name="mtp_eh_proj",
+            result_name="hidden",
+        )
+
+    with g.scope(f"layers.{mtp_layer}.self_attn"):
+        attn_norm = g.rms_norm(
+            x,
+            f"{p}.input_layernorm.weight",
+            eps=m.rms_norm_eps,
+            name=f"l{mtp_layer}_input_norm",
+            result_name="attn_norm",
+        )
+        attn_out = dsa_block(
+            g,
+            attn_norm,
+            prefix=f"{p}.self_attn",
+            layer=mtp_layer,
+            num_heads=m.num_attention_heads,
+            q_lora_rank=m.q_lora_rank,
+            kv_lora_rank=m.kv_lora_rank,
+            qk_nope_head_dim=m.qk_nope_head_dim,
+            v_head_dim=m.v_head_dim,
+            index_n_heads=m.index_n_heads,
+            index_head_dim=m.index_head_dim,
+            index_topk=m.index_topk,
+            mla_nope=m.mla_nope,
+            weight_quant="fp8_e4m3",
+            eps=m.rms_norm_eps,
+            state_name="mtp_dsa_kv",
+            name_prefix=f"l{mtp_layer}_dsa",
+        )
+        h_mid = g.residual_add(x, attn_out, name=f"l{mtp_layer}_attn_res", result_name="hidden_mid")
+
+    with g.scope(f"layers.{mtp_layer}.mlp"):
+        ffn_norm = g.rms_norm(
+            h_mid,
+            f"{p}.post_attention_layernorm.weight",
+            eps=m.rms_norm_eps,
+            name=f"l{mtp_layer}_post_attn_norm",
+            result_name="ffn_norm",
+        )
+        ffn_out = moe_block(
+            g,
+            ffn_norm,
+            prefix=f"{p}.mlp",
+            layer=mtp_layer,
+            n_experts=m.n_routed_experts,
+            topk=m.num_experts_per_tok,
+            moe_intermediate_size=m.moe_intermediate_size,
+            n_shared_experts=m.n_shared_experts,
+            swiglu_limit=m.swiglu_limit,
+            routed_scaling_factor=m.routed_scaling_factor,
+            has_e_score_bias=True,
+            expand_expert_weights=True,
+            weight_quant="fp8_e4m3",
+            name_prefix=f"l{mtp_layer}_moe",
+        )
+        next_hidden = g.residual_add(h_mid, ffn_out, name=f"l{mtp_layer}_ffn_res", result_name="next_hidden")
+
+    with g.scope("mtp_output"):
+        h_out = g.rms_norm(
+            next_hidden,
+            f"{p}.shared_head.norm.weight",
+            eps=m.rms_norm_eps,
+            name="final_norm",
+            result_name="mtp_norm",
+        )
+        logits = g.linear(
+            h_out,
+            "lm_head.weight",
+            out_dim=m.vocab_size,
+            role="replicated",
+            weight_quant="bf16",
+            name="lm_head",
+            result_name="logits",
+        )
+
+    g.outputs = (logits, next_hidden)
+    return g
+
+
+@register_model_spec("glm5_next_mtp")
+def build_glm5_next_mtp_spec(cfg: CompileConfig) -> ModelSpec:
+    """Co-located MTP draft ModelSpec sharing `GLM5NextConfig`, `embed_tokens`, and `lm_head`."""
+    m = _require_glm5_config(cfg)
+    mtp_layer = m.num_hidden_layers
+    p = f"model.language_model.layers.{mtp_layer}"
+
+    weights: list[WeightSpec] = [
+        # Shared with main backbone (deduplicated automatically in verifier & WeightStore)
+        _bf16("model.language_model.embed_tokens.weight", (m.vocab_size, m.hidden_size)),
+        _bf16("lm_head.weight", (m.vocab_size, m.hidden_size)),
+        # MTP Layer 45 dedicated projection & norms
+        _bf16(f"{p}.enorm.weight", (m.hidden_size,)),
+        _bf16(f"{p}.hnorm.weight", (m.hidden_size,)),
+        _bf16(f"{p}.eh_proj.weight", (m.hidden_size, 2 * m.hidden_size)),
+        _bf16(f"{p}.input_layernorm.weight", (m.hidden_size,)),
+        _bf16(f"{p}.post_attention_layernorm.weight", (m.hidden_size,)),
+        _bf16(f"{p}.shared_head.norm.weight", (m.hidden_size,)),
+    ]
+    _append_dsa_weights(weights, p, m)
+    _append_moe_weights(weights, p, mtp_layer, m)
+
+    states = [
+        StateSpec(
+            name="mtp_dsa_kv",
+            manager_kind="dsa_kv",
+            layer_indices=(mtp_layer,),
+            supports_prefix_cache=True,
+            supports_spec_rollback=True,
+            meta={
+                "rope_dim": m.index_head_dim,
+                "kv_lora_rank": m.kv_lora_rank,
+                "qk_rope_head_dim": m.qk_rope_head_dim,
+                "index_head_dim": m.index_head_dim,
+            },
+        ),
+    ]
+
+    return ModelSpec(
+        model_type="glm5_next_mtp",
+        num_layers=1,
+        hidden_size=m.hidden_size,
+        vocab_size=m.vocab_size,
+        weights=weights,
+        states=states,
+        phases=("prefill", "decode"),
+        build_graph=_build_glm5_next_mtp_graph,
     )

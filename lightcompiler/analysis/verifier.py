@@ -33,6 +33,7 @@ def verify_model_spec(
     spec: ModelSpec,
     cfg: CompileConfig,
     *,
+    companion_specs: tuple[ModelSpec, ...] = (),
     checkpoint_weight_keys: set[str] | None = None,
     index_json_path: str | Path | None = None,
     ignore_prefixes: tuple[str, ...] = ("model.visual.", "model.language_model.layers.45."),
@@ -50,34 +51,47 @@ def verify_model_spec(
 
     # 1. Expected keys & dynamic TP / EP / FP8 alignment invariants
     expected_keys: set[str] = set()
-    for w in spec.weights:
-        if w.key in expected_keys:
-            errors.append(f"Duplicate WeightSpec key: {w.key}")
-        expected_keys.add(w.key)
-        if w.has_fp8_scale:
-            if not w.scale_key:
-                errors.append(f"FP8 weight '{w.key}' missing scale_key")
-            else:
-                expected_keys.add(w.scale_key)
-            if len(w.shape) == 2 and (w.shape[0] % fp8_block != 0 or w.shape[1] % fp8_block != 0):
-                errors.append(
-                    f"FP8 weight '{w.key}' shape {w.shape} not aligned to block {fp8_block}"
-                )
+    weight_defs: dict[str, tuple[tuple[int, ...], str, str]] = {}
+    all_specs = (spec, *companion_specs)
+    for cur_spec in all_specs:
+        seen_in_spec: set[str] = set()
+        for w in cur_spec.weights:
+            if w.key in seen_in_spec:
+                errors.append(f"Duplicate WeightSpec key in '{cur_spec.model_type}': {w.key}")
+            seen_in_spec.add(w.key)
+            sig = (w.shape, w.dtype, w.role)
+            if w.key in weight_defs:
+                if weight_defs[w.key] != sig:
+                    errors.append(
+                        f"Shared weight '{w.key}' mismatch between specs: {weight_defs[w.key]} vs {sig}"
+                    )
+                continue
+            weight_defs[w.key] = sig
+            expected_keys.add(w.key)
+            if w.has_fp8_scale:
+                if not w.scale_key:
+                    errors.append(f"FP8 weight '{w.key}' missing scale_key")
+                else:
+                    expected_keys.add(w.scale_key)
+                if len(w.shape) == 2 and (w.shape[0] % fp8_block != 0 or w.shape[1] % fp8_block != 0):
+                    errors.append(
+                        f"FP8 weight '{w.key}' shape {w.shape} not aligned to block {fp8_block}"
+                    )
 
-        shard = resolve_weight_shard(w.role, cfg)
-        if tp > 1 and len(w.shape) >= 2:
-            if shard == "col" and w.shape[0] % tp != 0:
-                errors.append(f"Col-sharded '{w.key}' dim0={w.shape[0]} not divisible by tp={tp}")
-            if shard == "row" and w.shape[1] % tp != 0:
-                errors.append(f"Row-sharded '{w.key}' dim1={w.shape[1]} not divisible by tp={tp}")
-            if w.has_fp8_scale and shard == "col" and (w.shape[0] // tp) % fp8_block != 0:
-                errors.append(
-                    f"Col-sharded FP8 '{w.key}' per-rank dim0={w.shape[0] // tp} not divisible by {fp8_block}"
-                )
-            if w.has_fp8_scale and shard == "row" and (w.shape[1] // tp) % fp8_block != 0:
-                errors.append(
-                    f"Row-sharded FP8 '{w.key}' per-rank dim1={w.shape[1] // tp} not divisible by {fp8_block}"
-                )
+            shard = resolve_weight_shard(w.role, cfg)
+            if tp > 1 and len(w.shape) >= 2:
+                if shard == "col" and w.shape[0] % tp != 0:
+                    errors.append(f"Col-sharded '{w.key}' dim0={w.shape[0]} not divisible by tp={tp}")
+                if shard == "row" and w.shape[1] % tp != 0:
+                    errors.append(f"Row-sharded '{w.key}' dim1={w.shape[1]} not divisible by tp={tp}")
+                if w.has_fp8_scale and shard == "col" and (w.shape[0] // tp) % fp8_block != 0:
+                    errors.append(
+                        f"Col-sharded FP8 '{w.key}' per-rank dim0={w.shape[0] // tp} not divisible by {fp8_block}"
+                    )
+                if w.has_fp8_scale and shard == "row" and (w.shape[1] // tp) % fp8_block != 0:
+                    errors.append(
+                        f"Row-sharded FP8 '{w.key}' per-rank dim1={w.shape[1] // tp} not divisible by {fp8_block}"
+                    )
 
     # 2. Optional 0-GPU comparison against safetensors index.json
     if index_json_path is not None and checkpoint_weight_keys is None:
@@ -101,12 +115,14 @@ def verify_model_spec(
 
     # 3. Symbolic MacroGraph dataflow & state binding verification
     num_nodes = 0
-    if spec.build_graph is not None:
-        graph = spec.build_graph(cfg)
+    for cur_spec in all_specs:
+        if cur_spec.build_graph is None:
+            continue
+        graph = cur_spec.build_graph(cfg)
         assert isinstance(graph, MacroGraph)
-        num_nodes = len(graph.nodes)
+        num_nodes += len(graph.nodes)
         defined_tensors = {t.name for t in graph.inputs}
-        declared_states = {s.name for s in spec.states}
+        declared_states = {s.name for s in cur_spec.states}
         for node in graph.nodes:
             for inp in node.inputs:
                 if inp.name not in defined_tensors:

@@ -31,8 +31,9 @@ def compile_model_spec(
     pm = PassManager(verify_ssa=verify_ssa)
     base_graph = pm.run_pipeline(PRE_PHASE_STAGES, base_graph, cfg, "all")
 
+    phases = spec.phases or ("prefill", "decode", "verify")
     phase_graphs: dict[str, MacroGraph] = {}
-    for phase in ("prefill", "decode", "verify"):
+    for phase in phases:
         phase_graphs[phase] = lower_graph_for_phase(
             base_graph.clone(),
             cfg,
@@ -40,7 +41,8 @@ def compile_model_spec(
             pass_manager=pm,
         )
 
-    ws_bytes = plan_workspace_bytes(phase_graphs["prefill"], cfg)
+    ws_graph = phase_graphs.get("prefill") or next(iter(phase_graphs.values()))
+    ws_bytes = plan_workspace_bytes(ws_graph, cfg)
     return generate_code(
         spec=spec,
         phase_graphs=phase_graphs,
