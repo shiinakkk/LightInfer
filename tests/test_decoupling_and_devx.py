@@ -1029,3 +1029,134 @@ def test_colocated_glm5_next_mtp_draft_model_compiles_and_runs_end_to_end(
         cur_tok = torch.argmax(logits_d, dim=-1).to(torch.long)
 
 
+def test_mtp_speculative_decoding_exact_greedy_parity_and_replayssm_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EXT-1 + EXT-2 end-to-end verification:
+    1. ModelRunner.generate() with MTP enabled matches pure target greedy decode 100% token-for-token.
+    2. Explicit 0-match / partial-match / full-match verify rounds prove KDA SSM & conv1d ReplaySSM
+       rollback produces bit-exact states matching sequential target decode.
+    3. ReplicaDriver streams speculative multi-token deltas matching pure target 100% with zero leaks."""
+    from lightinfer.config import SpecConfig
+    from lightinfer.runtime.speculator import DraftPacket
+    from lightinfer.server import DeltaEvent, EndEvent, ReplicaDriver, SamplingConfig, SubmitRequest
+
+    monkeypatch.setenv("LIGHTOPS_FORCE_BACKEND", "reference")
+
+    base_cfg = _tiny_glm_config(tp_size=1)
+    base_cfg.spec = SpecConfig(enabled=False)
+    spec_cfg = _tiny_glm_config(tp_size=1)
+    spec_cfg.spec = SpecConfig(enabled=True, algorithm="mtp_eagle", num_steps=3, num_draft_tokens=4)
+
+    base_runner = ModelRunner(base_cfg, device="cpu", workspace_bytes=4 * 1024 * 1024)
+    spec_runner = ModelRunner(spec_cfg, device="cpu", workspace_bytes=4 * 1024 * 1024)
+    assert spec_runner.draft_spec is not None and spec_runner.draft_spec.model_type == "glm5_next_mtp"
+
+    # Share exact same weights (spec_runner loads backbone + MTP into one deduplicated WeightStore)
+    shared_weights = spec_runner.load_weights(dummy=True)
+    base_runner.weights = shared_weights
+    base_runner.init_states(num_kda_slots=4, num_dsa_pages=32, kv_dtype=torch.bfloat16)
+    spec_runner.init_states(num_kda_slots=4, num_dsa_pages=32, kv_dtype=torch.bfloat16)
+    assert spec_runner.spec_decode_active
+    assert "mtp_dsa_kv" in spec_runner.draft_states
+
+    prompt = [1, 7, 13, 42, 99]
+
+    # 1. End-to-end ModelRunner.generate() 100% exact greedy parity
+    base_tokens = base_runner.generate(prompt, max_new_tokens=10, temperature=0.0, req_id="base")
+    spec_tokens = spec_runner.generate(prompt, max_new_tokens=10, temperature=0.0, req_id="spec")
+    assert spec_tokens == base_tokens, f"Speculative mismatch: {spec_tokens} != {base_tokens}"
+    assert base_runner.active_request_handles() == {}
+    assert spec_runner.active_request_handles() == {}
+
+    # 2. Verify KDA SSM + conv1d bit-exact rollback across 0-match, partial-match (2/3), and full-match (3/3)
+    p_tensor = torch.tensor(prompt, dtype=torch.long)
+    base_logits = base_runner.prefill(p_tensor, req_id="rb_base")
+    t0 = int(torch.argmax(base_logits[-1]).item())
+    target_seq = [t0]
+    kda_snapshots: dict[int, tuple[torch.Tensor, ...]] = {}
+    for step in range(1, 9):
+        lg = base_runner.decode_step(torch.tensor([target_seq[-1]], dtype=torch.long), req_id="rb_base")
+        target_seq.append(int(torch.argmax(lg[-1]).item()))
+        kda_b = base_runner.states["kda_state"]
+        slot_b = kda_b._req_handles["rb_base"][0]
+        kda_snapshots[step] = (
+            kda_b.ssm_buffer[:, slot_b].clone(),
+            kda_b.conv_q_buffer[:, slot_b].clone(),
+            kda_b.conv_k_buffer[:, slot_b].clone(),
+            kda_b.conv_v_buffer[:, slot_b].clone(),
+        )
+    base_runner.release_req("rb_base")
+
+    # Run spec_runner with controlled drafts to hit all 3 rollback regimes deterministically
+    spec_logits = spec_runner.prefill(p_tensor, req_id="rb_spec")
+    assert int(torch.argmax(spec_logits[-1]).item()) == t0
+    spec_runner.prime_spec_after_prefill("rb_spec", t0, temperature=0.0)
+
+    def _wrong_tok(tok: int) -> int:
+        return (tok + 1) % spec_cfg.model.vocab_size
+
+    planned_drafts = [
+        [_wrong_tok(target_seq[1]), _wrong_tok(target_seq[2]), _wrong_tok(target_seq[3])],  # 0/3 match -> acc=1 (step 1)
+        [target_seq[2], target_seq[3], _wrong_tok(target_seq[4])],                          # 2/3 match -> acc=3 (step 4)
+        [target_seq[5], target_seq[6], target_seq[7]],                                      # 3/3 match -> acc=4 (step 8)
+    ]
+    expected_steps = [(0, 1, target_seq[1:2], 1), (2, 3, target_seq[2:5], 4), (3, 4, target_seq[5:9], 8)]
+
+    orig_propose = spec_runner.speculator.propose
+    plan_iter = iter(planned_drafts)
+
+    def _forced_propose(batch: Any, runner: Any, ctx: Any) -> DraftPacket:
+        # Still exercise real propose() to verify draft rollout runs cleanly, then substitute planned drafts
+        pkt = orig_propose(batch, runner, ctx)
+        assert pkt.draft_token_ids.shape == (1, 3)
+        forced = next(plan_iter)
+        return DraftPacket(
+            draft_token_ids=torch.tensor([forced], dtype=torch.long, device=runner.device),
+            extra={"req_id": batch["req_id"], "draft_tokens": forced},
+        )
+
+    monkeypatch.setattr(spec_runner.speculator, "propose", _forced_propose)
+    cur_last = t0
+    for exp_matched, exp_acc, exp_toks, target_step_idx in expected_steps:
+        res = spec_runner.spec_decode_step(cur_last, req_id="rb_spec", temperature=0.0, num_draft_steps=3)
+        assert res.num_matched == exp_matched
+        assert res.accept_len == exp_acc
+        assert res.accepted_tokens == exp_toks
+        cur_last = res.accepted_tokens[-1]
+
+        # KDA SSM + Q/K/V conv1d states must match sequential target decode BIT-FOR-BIT!
+        kda_s = spec_runner.states["kda_state"]
+        slot_s = kda_s._req_handles["rb_spec"][0]
+        exp_ssm, exp_cq, exp_ck, exp_cv = kda_snapshots[target_step_idx]
+        torch.testing.assert_close(kda_s.ssm_buffer[:, slot_s], exp_ssm, rtol=0, atol=0)
+        torch.testing.assert_close(kda_s.conv_q_buffer[:, slot_s], exp_cq, rtol=0, atol=0)
+        torch.testing.assert_close(kda_s.conv_k_buffer[:, slot_s], exp_ck, rtol=0, atol=0)
+        torch.testing.assert_close(kda_s.conv_v_buffer[:, slot_s], exp_cv, rtol=0, atol=0)
+
+    monkeypatch.setattr(spec_runner.speculator, "propose", orig_propose)
+    spec_runner.release_req("rb_spec")
+    assert spec_runner.active_request_handles() == {}
+
+    # 3. ReplicaDriver speculative streaming parity + zero leak
+    driver = ReplicaDriver(spec_runner)
+    events: list[Any] = []
+    driver.submit(
+        SubmitRequest(
+            req_id="drv_spec",
+            prompt_token_ids=prompt,
+            sampling=SamplingConfig(temperature=0.0, max_new_tokens=10),
+        ),
+        events.append,
+    )
+    while driver.step():
+        pass
+    streamed = [tok for ev in events if isinstance(ev, DeltaEvent) for tok in ev.token_ids]
+    assert streamed == base_tokens
+    assert isinstance(events[-1], EndEvent) and events[-1].finish_reason == "length"
+    assert driver.spec_steps >= 1
+    assert driver.spec_total_draft_tokens > 0
+    assert spec_runner.active_request_handles() == {}
+
+
+

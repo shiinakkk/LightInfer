@@ -49,6 +49,8 @@ class ExecContext:
     batch_meta: BatchMeta | None = None
     rope_cos: torch.Tensor | None = None
     rope_sin: torch.Tensor | None = None
+    capture_hidden_states: bool = False
+    last_hidden_states: torch.Tensor | None = None
     graph_breaks: list[str] = field(default_factory=list)
     probes: dict[str, tuple[float, float]] = field(default_factory=dict)
     capture_probe_tensors: bool = False

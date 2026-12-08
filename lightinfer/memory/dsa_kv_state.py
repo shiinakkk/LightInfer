@@ -131,9 +131,15 @@ class DSAKVStateManager:
         if op == "indexer_rope_write_paged_kv":
             return self.indexer_buffer[slot], meta.slot_mapping, self.kv_buffer[slot]
         if op == "dsa_indexer_topk":
-            if phase == "prefill":
+            if phase in ("prefill", "verify"):
                 n_tok = int(t_len) if t_len is not None else int(meta.positions.shape[0])
-                bt = meta.block_table[:1].expand(n_tok, -1).contiguous()
+                if meta.block_table.shape[0] == n_tok:
+                    bt = meta.block_table
+                elif meta.block_table.shape[0] == 1:
+                    bt = meta.block_table[:1].expand(n_tok, -1).contiguous()
+                else:
+                    s_len = max(1, n_tok // meta.block_table.shape[0])
+                    bt = meta.block_table.repeat_interleave(s_len, dim=0).contiguous()
                 sl = (meta.positions + 1).to(torch.int32).contiguous()
             else:
                 bt, sl = meta.block_table, meta.seq_lens

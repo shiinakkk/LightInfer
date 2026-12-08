@@ -24,7 +24,7 @@ from lightops.dispatch.hot_reload import (
 
 from lightcompiler.codegen import CompiledModelArtifact
 from lightcompiler.compile import compile_model_spec
-from lightcompiler.frontend import ModelSpec, build_model_spec
+from lightcompiler.frontend import ModelSpec, build_draft_model_spec, build_model_spec
 from lightinfer.config import EngineConfig
 from lightinfer.memory import (
     DSAKVStateManager,
@@ -34,7 +34,7 @@ from lightinfer.memory import (
 )
 from lightinfer.runtime.context import BatchMeta, ExecContext
 from lightinfer.runtime.cuda_graph import CudaGraphRunner
-from lightinfer.runtime.speculator import Speculator, get_speculator
+from lightinfer.runtime.speculator import SpecStepResult, Speculator, get_speculator
 from lightinfer.weights.loader import WeightStore, load_dummy_weights, load_safetensors_weights
 
 
@@ -147,6 +147,29 @@ class ModelRunner:
         self.speculator: Speculator | None = (
             get_speculator(cfg.spec.algorithm)(cfg.spec) if cfg.spec.enabled else None
         )
+        self.draft_spec: ModelSpec | None = (
+            build_draft_model_spec(cfg, self.spec)
+            if (cfg.spec.enabled and self.spec.draft_model_type)
+            else None
+        )
+        self.draft_artifact: CompiledModelArtifact | None = None
+        self.draft_forward_prefill: Callable[..., Any] | None = None
+        self.draft_forward_decode: Callable[..., Any] | None = None
+        if self.draft_spec is not None:
+            self.draft_artifact = compile_model_spec(
+                self.draft_spec,
+                cfg,
+                emit_probes=emit_probes,
+                unroll_layers=unroll_layers,
+            )
+            if cfg.dump_generated_dir:
+                self.draft_artifact.dump(cfg.dump_generated_dir)
+            draft_mod = self.draft_artifact.compile_module(
+                module_name=f"lightinfer._hot.{self.draft_spec.model_type}_default_v{self._hot_gen}"
+            )
+            self.draft_forward_prefill = getattr(draft_mod, "forward_prefill", None)
+            self.draft_forward_decode = getattr(draft_mod, "forward_decode", None)
+
         rope_dim = self._infer_rope_dim()
         self.ctx = ExecContext.create(
             self.device,
@@ -158,9 +181,24 @@ class ModelRunner:
         )
         self.weights: WeightStore | None = None
         self.states: dict[str, Any] = {}
+        self.draft_states: dict[str, Any] = {}
         self._req_seq_len: dict[str, int] = {}
+        self._req_prompt_ids: dict[str, torch.Tensor] = {}
+        self._req_prefill_hidden: dict[str, torch.Tensor] = {}
         self._decode_graph_buffers: dict[int, dict[str, Any]] = {}
         self._capture_max_pages: int = 64
+
+    @property
+    def has_draft_model(self) -> bool:
+        return (
+            self.draft_spec is not None
+            and self.draft_forward_decode is not None
+            and bool(self.draft_states)
+        )
+
+    @property
+    def spec_decode_active(self) -> bool:
+        return self.speculator is not None and self.cfg.spec.enabled and self.has_draft_model
 
     def _infer_rope_dim(self) -> int:
         # Derive RoPE dim strictly from declarative StateSpec.meta (zero IR node inspection)
@@ -589,10 +627,12 @@ class ModelRunner:
         dummy: bool = False,
         max_layers: int | None = None,
     ) -> WeightStore:
+        companion = (self.draft_spec,) if self.draft_spec is not None else ()
         if dummy or model_dir is None:
             self.weights = load_dummy_weights(
                 self.spec,
                 self.cfg,
+                companion_specs=companion,
                 device=self.device,
                 tp_rank=self.tp_rank,
                 tp_size=self.tp_size,
@@ -603,6 +643,7 @@ class ModelRunner:
                 model_dir,
                 self.spec,
                 self.cfg,
+                companion_specs=companion,
                 device=self.device,
                 tp_rank=self.tp_rank,
                 tp_size=self.tp_size,
@@ -610,25 +651,22 @@ class ModelRunner:
             )
         return self.weights
 
-    def init_states(
+    def _instantiate_state_specs(
         self,
+        state_specs: list[Any],
         *,
-        num_kda_slots: int = 32,
-        num_dsa_pages: int = 256,
-        num_kv_pages: int | None = None,
-        kv_dtype: torch.dtype = torch.bfloat16,
+        num_kda_slots: int,
+        pages_count: int,
+        kv_dtype: torch.dtype,
     ) -> dict[str, Any]:
-        """Instantiate exactly the StateManagers declared in `self.spec.states`."""
         m = self.cfg.model
-        pages_count = num_kv_pages if num_kv_pages is not None else num_dsa_pages
-        self.states = {}
-
-        for st in self.spec.states:
+        out: dict[str, Any] = {}
+        for st in state_specs:
             meta = st.meta
             if st.manager_kind == "kda_state":
                 num_heads = int(meta.get("num_heads", m.num_attention_heads))
                 heads_per_rank = max(1, num_heads // max(1, self.tp_size))
-                self.states[st.name] = KDAStateManager(
+                out[st.name] = KDAStateManager(
                     num_kda_layers=len(st.layer_indices),
                     num_slots=num_kda_slots,
                     num_heads_per_rank=heads_per_rank,
@@ -639,7 +677,7 @@ class ModelRunner:
                     allocate_tensors=True,
                 )
             elif st.manager_kind == "dsa_kv":
-                self.states[st.name] = DSAKVStateManager(
+                out[st.name] = DSAKVStateManager(
                     num_dsa_layers=len(st.layer_indices),
                     num_pages=pages_count,
                     page_size=self.cfg.memory.page_size,
@@ -656,7 +694,7 @@ class ModelRunner:
                 num_kv_heads = int(meta.get("num_kv_heads", m.num_attention_heads))
                 head_dim = int(meta.get("head_dim", self._infer_rope_dim()))
                 kv_heads_per_rank = max(1, num_kv_heads // max(1, self.tp_size))
-                self.states[st.name] = StandardKVStateManager(
+                out[st.name] = StandardKVStateManager(
                     num_layers=len(st.layer_indices),
                     num_pages=pages_count,
                     page_size=self.cfg.memory.page_size,
@@ -669,28 +707,62 @@ class ModelRunner:
                 )
             else:
                 mgr_cls = get_state_manager(st.manager_kind)
-                self.states[st.name] = mgr_cls(
+                out[st.name] = mgr_cls(
                     layer_indices=st.layer_indices,
                     device=self.device,
                     allocate_tensors=True,
                     **meta,
                 )
+        return out
+
+    def init_states(
+        self,
+        *,
+        num_kda_slots: int = 32,
+        num_dsa_pages: int = 256,
+        num_kv_pages: int | None = None,
+        kv_dtype: torch.dtype = torch.bfloat16,
+    ) -> dict[str, Any]:
+        """Instantiate exactly the StateManagers declared in `self.spec.states` (and companion draft)."""
+        pages_count = num_kv_pages if num_kv_pages is not None else num_dsa_pages
+        self.states = self._instantiate_state_specs(
+            self.spec.states,
+            num_kda_slots=num_kda_slots,
+            pages_count=pages_count,
+            kv_dtype=kv_dtype,
+        )
+        if self.draft_spec is not None:
+            self.draft_states = self._instantiate_state_specs(
+                self.draft_spec.states,
+                num_kda_slots=num_kda_slots,
+                pages_count=pages_count,
+                kv_dtype=kv_dtype,
+            )
+        else:
+            self.draft_states = {}
         return self.states
 
-    def _prepare_states_for_step(self, batch: Any) -> None:
+    def _prepare_states_for_step(self, batch: Any, states_map: dict[str, Any] | None = None) -> None:
         """Let every StateManager refresh its own per-step (fixed-address) state/index views."""
-        for sm in self.states.values():
+        target = self.states if states_map is None else states_map
+        for sm in target.values():
             prep = getattr(sm, "prepare_step", None)
             if callable(prep):
                 prep(batch, self.ctx)
 
-    def _ensure_req_allocated(self, req_id: str, total_tokens: int) -> tuple[int, list[int]]:
+    def _ensure_req_allocated(
+        self,
+        req_id: str,
+        total_tokens: int,
+        states_map: dict[str, Any] | None = None,
+    ) -> tuple[int, list[int]]:
         """Delegate per-request allocation to each StateManager without hardcoding state names."""
-        if req_id not in self._req_seq_len:
+        target = self.states if states_map is None else states_map
+        if states_map is None and req_id not in self._req_seq_len:
             self._req_seq_len[req_id] = 0
         slot_handle = 0
         paged_handles: list[int] = []
-        for sm in self.states.values():
+        for sm in target.values():
             ensure_fn = getattr(sm, "ensure_req", None)
             if not callable(ensure_fn):
                 continue
@@ -703,16 +775,20 @@ class ModelRunner:
         return slot_handle, paged_handles
 
     def release_req(self, req_id: str) -> None:
-        for sm in self.states.values():
+        for sm in (*self.states.values(), *self.draft_states.values()):
             rel_fn = getattr(sm, "release_req", None)
             if callable(rel_fn):
                 rel_fn(req_id)
+        if self.speculator is not None and hasattr(self.speculator, "release_req"):
+            self.speculator.release_req(req_id)
         self._req_seq_len.pop(req_id, None)
+        self._req_prompt_ids.pop(req_id, None)
+        self._req_prefill_hidden.pop(req_id, None)
 
     def active_request_handles(self) -> dict[str, dict[str, list[int]]]:
         """Return currently allocated per-request handles across all StateManagers (empty when all released)."""
         active: dict[str, dict[str, list[int]]] = {}
-        for name, sm in self.states.items():
+        for name, sm in (*self.states.items(), *self.draft_states.items()):
             req_map = getattr(sm, "_req_handles", None)
             if isinstance(req_map, dict) and req_map:
                 active[name] = {k: list(v) for k, v in req_map.items()}
@@ -739,6 +815,8 @@ class ModelRunner:
         cu_seqlens = torch.tensor([0, t_len], dtype=torch.int32, device=self.device)
 
         self.ctx.workspace.reset()
+        self.ctx.capture_hidden_states = self.spec_decode_active
+        self.ctx.last_hidden_states = None
         self.ctx.batch_meta = BatchMeta(
             positions=positions,
             slot_mapping=slot_mapping,
@@ -749,8 +827,14 @@ class ModelRunner:
             is_prefill=True,
         )
         self._prepare_states_for_step({"req_id": req_id, "phase": "prefill", "num_tokens": t_len})
-        logits = self.forward_prefill(ids, self.weights, self.states, self.ctx)
+        try:
+            logits = self.forward_prefill(ids, self.weights, self.states, self.ctx)
+        finally:
+            self.ctx.capture_hidden_states = False
         self._req_seq_len[req_id] = t_len
+        if self.spec_decode_active and self.ctx.last_hidden_states is not None:
+            self._req_prompt_ids[req_id] = ids.detach()
+            self._req_prefill_hidden[req_id] = self.ctx.last_hidden_states.detach()
         return logits
 
     @torch.inference_mode()
@@ -885,6 +969,168 @@ class ModelRunner:
         self._req_seq_len[req_id] = new_len
         return logits
 
+    # ------------------------------------------------------------------
+    # Speculative Decoding (Companion Draft Extend/Decode + Target Verify)
+    # ------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def draft_extend(
+        self,
+        req_id: str,
+        token_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        start_pos: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run companion draft model over `t_len` accepted/prompt tokens starting at `start_pos`."""
+        assert self.weights is not None and self.has_draft_model
+        ids = token_ids.to(self.device, dtype=torch.long).reshape(-1)
+        h = hidden_states.to(self.device)
+        t_len = int(ids.shape[0])
+        end_len = start_pos + t_len
+        page_size = self.cfg.memory.page_size
+
+        kda_slot, pages = self._ensure_req_allocated(req_id, end_len, states_map=self.draft_states)
+        positions = torch.arange(start_pos, end_len, dtype=torch.int32, device=self.device)
+        if pages:
+            slots = [
+                pages[p // page_size] * page_size + (p % page_size)
+                for p in range(start_pos, end_len)
+            ]
+            block_table = torch.tensor([pages], dtype=torch.int32, device=self.device)
+        else:
+            slots = [0] * t_len
+            block_table = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+
+        self.ctx.workspace.reset()
+        self.ctx.batch_meta = BatchMeta(
+            positions=positions,
+            slot_mapping=torch.tensor(slots, dtype=torch.int32, device=self.device),
+            block_table=block_table,
+            seq_lens=torch.tensor([end_len], dtype=torch.int32, device=self.device),
+            kda_cache_indices=torch.tensor([kda_slot], dtype=torch.int32, device=self.device),
+            cu_seqlens=torch.tensor([0, t_len], dtype=torch.int32, device=self.device),
+            is_prefill=(t_len > 1),
+        )
+        phase = "decode" if (t_len == 1 and self.draft_forward_decode is not None) else "prefill"
+        self._prepare_states_for_step(
+            {"req_id": req_id, "phase": phase, "num_tokens": t_len},
+            states_map=self.draft_states,
+        )
+        fn = self.draft_forward_decode if phase == "decode" else self.draft_forward_prefill
+        assert fn is not None, f"Companion draft model does not compile phase '{phase}'"
+        return fn(ids, h, self.weights, self.draft_states, self.ctx)
+
+    @torch.inference_mode()
+    def draft_decode_step(
+        self,
+        req_id: str,
+        token_id: torch.Tensor,
+        hidden_state: torch.Tensor,
+        *,
+        pos: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one autoregressive decode step of the companion draft model at `pos`."""
+        return self.draft_extend(req_id, token_id.reshape(1), hidden_state.reshape(1, -1), start_pos=pos)
+
+    @torch.inference_mode()
+    def verify_step(self, verify_ids: torch.Tensor, *, req_id: str = "req0") -> torch.Tensor:
+        """Run target `forward_verify` on `S = K + 1` candidate tokens, snapshotting states for rollback."""
+        assert self.weights is not None, "Call load_weights() first"
+        ids = verify_ids.to(self.device, dtype=torch.long).reshape(-1)
+        s_len = int(ids.shape[0])
+        base_pos = self._req_seq_len[req_id]
+        end_len = base_pos + s_len
+        page_size = self.cfg.memory.page_size
+
+        kda_slot, pages = self._ensure_req_allocated(req_id, end_len)
+        snap_batch = {"req_id": req_id, "req_ids": [req_id], "num_verify_tokens": s_len}
+        for sm in self.states.values():
+            snap_fn = getattr(sm, "snapshot_for_spec", None)
+            if callable(snap_fn):
+                snap_fn(snap_batch)
+
+        positions = torch.arange(base_pos, end_len, dtype=torch.int32, device=self.device)
+        if pages:
+            slots = [
+                pages[p // page_size] * page_size + (p % page_size)
+                for p in range(base_pos, end_len)
+            ]
+            block_table = torch.tensor([pages], dtype=torch.int32, device=self.device)
+        else:
+            slots = [0] * s_len
+            block_table = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+
+        self.ctx.workspace.reset()
+        self.ctx.capture_hidden_states = True
+        self.ctx.last_hidden_states = None
+        self.ctx.batch_meta = BatchMeta(
+            positions=positions,
+            slot_mapping=torch.tensor(slots, dtype=torch.int32, device=self.device),
+            block_table=block_table,
+            seq_lens=torch.tensor([end_len], dtype=torch.int32, device=self.device),
+            kda_cache_indices=torch.tensor([kda_slot], dtype=torch.int32, device=self.device),
+            accept_lens=None,
+            is_prefill=False,
+        )
+        self._prepare_states_for_step({"req_id": req_id, "phase": "verify", "num_tokens": s_len})
+        try:
+            logits = self.forward_verify(ids, self.weights, self.states, self.ctx)
+        finally:
+            self.ctx.capture_hidden_states = False
+        return logits
+
+    @torch.inference_mode()
+    def prime_spec_after_prefill(
+        self,
+        req_id: str,
+        first_token: int,
+        *,
+        temperature: float = 0.0,
+    ) -> None:
+        """Populate companion draft KV cache right after target prefill samples `first_token`."""
+        if not self.spec_decode_active or self.speculator is None:
+            return
+        prompt_ids = self._req_prompt_ids.pop(req_id, None)
+        prefill_h = self._req_prefill_hidden.pop(req_id, None)
+        if prompt_ids is None or prefill_h is None:
+            return
+        on_prefill = getattr(self.speculator, "on_prefill", None)
+        if callable(on_prefill):
+            on_prefill(
+                req_id=req_id,
+                prompt_ids=prompt_ids,
+                first_token=first_token,
+                target_hidden=prefill_h,
+                runner=self,
+                temperature=temperature,
+            )
+
+    @torch.inference_mode()
+    def spec_decode_step(
+        self,
+        last_token: int,
+        *,
+        req_id: str = "req0",
+        temperature: float = 0.0,
+        num_draft_steps: int | None = None,
+    ) -> SpecStepResult:
+        """Execute one full propose (K draft steps) -> target verify (K+1) -> accept/rollback -> draft extend."""
+        assert self.spec_decode_active and self.speculator is not None
+        batch = {
+            "req_id": req_id,
+            "last_token": int(last_token),
+            "temperature": float(temperature),
+            "runner": self,
+        }
+        if num_draft_steps is not None:
+            batch["num_draft_steps"] = int(num_draft_steps)
+        draft = self.speculator.propose(batch, self, self.ctx)
+        target_logits = self.speculator.verify(batch, draft, self, self.ctx)
+        return self.speculator.accept_and_commit(
+            batch, draft, target_logits, list(self.states.values()), self.ctx
+        )
+
     @torch.inference_mode()
     def generate(
         self,
@@ -903,10 +1149,29 @@ class ModelRunner:
         next_tok = lightops.ops.sample_tokens(logits[-1:], temperature=temperature)
         generated = [int(next_tok.item())]
 
-        for _ in range(max_new_tokens - 1):
-            logits = self.decode_step(next_tok, req_id=req_id)
-            next_tok = lightops.ops.sample_tokens(logits[-1:], temperature=temperature)
-            generated.append(int(next_tok.item()))
+        if self.spec_decode_active and max_new_tokens > 1 and self.speculator is not None:
+            self.prime_spec_after_prefill(req_id, generated[0], temperature=temperature)
+            while len(generated) < max_new_tokens:
+                remaining = max_new_tokens - len(generated)
+                if remaining == 1:
+                    tok_t = torch.tensor([generated[-1]], dtype=torch.long, device=self.device)
+                    logits = self.decode_step(tok_t, req_id=req_id)
+                    nxt = lightops.ops.sample_tokens(logits[-1:], temperature=temperature)
+                    generated.append(int(nxt.item()))
+                    break
+                k_steps = min(getattr(self.speculator, "num_draft_steps", 1), remaining - 1)
+                res = self.spec_decode_step(
+                    generated[-1],
+                    req_id=req_id,
+                    temperature=temperature,
+                    num_draft_steps=k_steps,
+                )
+                generated.extend(res.accepted_tokens[:remaining])
+        else:
+            for _ in range(max_new_tokens - 1):
+                logits = self.decode_step(next_tok, req_id=req_id)
+                next_tok = lightops.ops.sample_tokens(logits[-1:], temperature=temperature)
+                generated.append(int(next_tok.item()))
 
         self.release_req(req_id)
         return generated

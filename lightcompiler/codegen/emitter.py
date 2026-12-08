@@ -319,13 +319,16 @@ def _emit_phase_fn(
         elif op == "rms_norm":
             norm_in = in_t
             if node.name == "final_norm":
-                if phase == "prefill":
+                if phase == "prefill" or has_mhc or len(graph.outputs) == 1:
                     norm_in = names.fresh("lm_head_in") if in_t in output_names else in_t
-                    emit(norm_in, "_rt.prefill_lm_head_input", in_t, "ctx")
-                if has_mhc:
-                    if norm_in == in_t and in_t in output_names:
-                        norm_in = names.fresh("mhc_collapsed")
-                    lines.append(f"    {norm_in} = {norm_in}.sum(dim=1) if {norm_in}.ndim == 3 else {norm_in}")
+                    emit(
+                        norm_in,
+                        "_rt.prepare_final_norm_input",
+                        in_t,
+                        "ctx",
+                        f"is_prefill={phase == 'prefill'!r}",
+                        f"has_mhc={has_mhc!r}",
+                    )
             emit(
                 out_name,
                 "lightops.ops.rms_norm",
@@ -513,27 +516,52 @@ def _emit_phase_fn(
             field = str(node.attrs.get("state_field", "conv_q_buffer"))
             conv_buf = names.auxiliary(node, "conv_buf")
             conv_idx = names.auxiliary(node, "conv_idx")
-            emit(
-                (conv_buf, conv_idx),
-                "_rt.bind_state",
-                f"states[{st!r}]",
-                repr(op),
-                "ctx",
-                f"layer={layer}",
-                phase_arg,
-                f"field={field!r}",
-            )
-            emit(
-                out_name,
-                "lightops.ops.causal_conv1d_update",
-                in_t,
-                conv_buf,
-                _weight(node.weights[0]),
-                conv_idx,
-                f"apply_silu={bool(node.attrs.get('apply_silu', True))}",
-                phase_arg,
-                label=node.name,
-            )
+            if phase == "verify":
+                conv_steps = names.auxiliary(node, "conv_steps")
+                emit(
+                    (conv_buf, conv_idx, conv_steps),
+                    "_rt.bind_state",
+                    f"states[{st!r}]",
+                    repr(op),
+                    "ctx",
+                    f"layer={layer}",
+                    phase_arg,
+                    f"field={field!r}",
+                )
+                emit(
+                    out_name,
+                    "_rt.causal_conv1d_verify",
+                    in_t,
+                    conv_buf,
+                    _weight(node.weights[0]),
+                    conv_idx,
+                    conv_steps,
+                    f"apply_silu={bool(node.attrs.get('apply_silu', True))}",
+                    phase_arg,
+                    label=node.name,
+                )
+            else:
+                emit(
+                    (conv_buf, conv_idx),
+                    "_rt.bind_state",
+                    f"states[{st!r}]",
+                    repr(op),
+                    "ctx",
+                    f"layer={layer}",
+                    phase_arg,
+                    f"field={field!r}",
+                )
+                emit(
+                    out_name,
+                    "lightops.ops.causal_conv1d_update",
+                    in_t,
+                    conv_buf,
+                    _weight(node.weights[0]),
+                    conv_idx,
+                    f"apply_silu={bool(node.attrs.get('apply_silu', True))}",
+                    phase_arg,
+                    label=node.name,
+                )
 
         elif op in ("kda_chunk_prefill", "kda_recurrent_decode", "kda_replayssm_verify"):
             if node.attrs.get("minimal"):
@@ -577,8 +605,9 @@ def _emit_phase_fn(
                     )
                 elif op == "kda_replayssm_verify":
                     ssm_acc = names.auxiliary(node, "ssm_acc")
+                    ssm_steps = names.auxiliary(node, "ssm_steps")
                     emit(
-                        (ssm_buf, ssm_idx, ssm_acc),
+                        (ssm_buf, ssm_idx, ssm_acc, ssm_steps),
                         "_rt.bind_state",
                         f"states[{st!r}]",
                         repr(op),
@@ -601,6 +630,7 @@ def _emit_phase_fn(
                         ssm_buf,
                         ssm_idx,
                         f"accept_lens={ssm_acc}",
+                        f"step_states={ssm_steps}",
                         phase_arg,
                         label=node.name,
                     )

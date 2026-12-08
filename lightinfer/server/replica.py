@@ -264,6 +264,9 @@ class ReplicaDriver:
         # Observable counters for diagnostics & tests
         self.prefill_steps: int = 0
         self.decode_steps: int = 0
+        self.spec_steps: int = 0
+        self.spec_total_draft_tokens: int = 0
+        self.spec_total_matched_tokens: int = 0
         self.completed_requests: int = 0
         self.aborted_requests: int = 0
 
@@ -346,6 +349,9 @@ class ReplicaDriver:
                 "pending_admin_commands": len(self._admin_queue),
                 "prefill_steps": self.prefill_steps,
                 "decode_steps": self.decode_steps,
+                "spec_steps": self.spec_steps,
+                "spec_total_draft_tokens": self.spec_total_draft_tokens,
+                "spec_total_matched_tokens": self.spec_total_matched_tokens,
                 "completed_requests": self.completed_requests,
                 "aborted_requests": self.aborted_requests,
             }
@@ -507,10 +513,77 @@ class ReplicaDriver:
                 # Explicitly completes after prefill without executing decode_step!
                 self._release_active(new_active, finish_reason="length")
             else:
+                if self.runner.spec_decode_active:
+                    self._broadcast_tp_command(
+                        {
+                            "op": "spec_prime",
+                            "req_id": req.req_id,
+                            "first_token": first_tok,
+                            "temperature": req.sampling.temperature,
+                        }
+                    )
+                    self.runner.prime_spec_after_prefill(
+                        req.req_id, first_tok, temperature=req.sampling.temperature
+                    )
                 self._active = new_active
             return True
 
-        # 4. Single Decode Step on the active request (zero-pickle 16-byte GPU broadcast)
+        # 4. Decode Step on the active request (Speculative MTP when active, else 1-token fast path)
+        remaining = active.req.sampling.max_new_tokens - active.emitted_tokens
+        use_spec = (
+            self.runner.spec_decode_active
+            and remaining > 1
+            and self.runner.speculator is not None
+            and getattr(self.runner.speculator, "has_req", lambda _: False)(active.req.req_id)
+        )
+        if use_spec:
+            try:
+                k_steps = min(getattr(self.runner.speculator, "num_draft_steps", 1), remaining - 1)
+                self._broadcast_tp_command(
+                    {
+                        "op": "spec_step",
+                        "req_id": active.req.req_id,
+                        "last_token": active.last_token,
+                        "temperature": active.req.sampling.temperature,
+                        "num_draft_steps": k_steps,
+                    }
+                )
+                spec_res = self.runner.spec_decode_step(
+                    active.last_token,
+                    req_id=active.req.req_id,
+                    temperature=active.req.sampling.temperature,
+                    num_draft_steps=k_steps,
+                )
+                self.decode_steps += 1
+                self.spec_steps += 1
+                self.spec_total_draft_tokens += len(spec_res.draft_tokens)
+                self.spec_total_matched_tokens += spec_res.num_matched
+            except Exception as exc:
+                self._active = None
+                self._release_active(active, finish_reason="error", error=f"{type(exc).__name__}: {exc}")
+                return True
+
+            emitted_chunk: list[int] = []
+            hit_eos = False
+            for tok in spec_res.accepted_tokens[:remaining]:
+                emitted_chunk.append(tok)
+                if (not active.req.sampling.ignore_eos) and (tok in active.req.sampling.stop_token_ids):
+                    hit_eos = True
+                    break
+
+            offset = active.emitted_tokens
+            active.last_token = emitted_chunk[-1]
+            active.emitted_tokens += len(emitted_chunk)
+            active.emit(DeltaEvent(req_id=active.req.req_id, offset=offset, token_ids=tuple(emitted_chunk)))
+
+            if hit_eos:
+                self._active = None
+                self._release_active(active, finish_reason="stop")
+            elif active.emitted_tokens >= active.req.sampling.max_new_tokens:
+                self._active = None
+                self._release_active(active, finish_reason="length")
+            return True
+
         try:
             tok_t = self._broadcast_tp_decode(active.last_token)
             logits = self.runner.decode_step(tok_t, req_id=active.req.req_id)
@@ -578,6 +651,25 @@ def run_tp_follower_loop(runner: ModelRunner) -> None:
                 runner.prefill(p_tensor, req_id=active_req_id)
             except Exception as exc:
                 print(f"[TP rank {runner.tp_rank}] prefill error: {exc}", flush=True)
+        elif op == "spec_prime":
+            try:
+                runner.prime_spec_after_prefill(
+                    str(msg["req_id"]),
+                    int(msg["first_token"]),
+                    temperature=float(msg.get("temperature", 0.0)),
+                )
+            except Exception as exc:
+                print(f"[TP rank {runner.tp_rank}] spec_prime error: {exc}", flush=True)
+        elif op == "spec_step":
+            try:
+                runner.spec_decode_step(
+                    int(msg["last_token"]),
+                    req_id=str(msg["req_id"]),
+                    temperature=float(msg.get("temperature", 0.0)),
+                    num_draft_steps=int(msg["num_draft_steps"]),
+                )
+            except Exception as exc:
+                print(f"[TP rank {runner.tp_rank}] spec_step error: {exc}", flush=True)
         elif op == "release":
             try:
                 runner.release_req(msg["req_id"])

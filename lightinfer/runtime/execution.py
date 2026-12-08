@@ -66,13 +66,15 @@ def bind_state(
         return getattr(state_mgr, field)[slot], meta.kda_cache_indices, meta.cu_seqlens
     if op == "causal_conv1d_update":
         field = str(kwargs.get("field") or "conv_q_buffer")
+        if phase == "verify":
+            return getattr(state_mgr, field)[slot], meta.kda_cache_indices, None
         return getattr(state_mgr, field)[slot], meta.kda_cache_indices
     if op == "kda_chunk_prefill":
         return state_mgr.ssm_buffer[slot], int(meta.kda_cache_indices[0].item())
     if op == "kda_recurrent_decode":
         return state_mgr.ssm_buffer[slot], meta.kda_cache_indices
     if op == "kda_replayssm_verify":
-        return state_mgr.ssm_buffer[slot], meta.kda_cache_indices, meta.accept_lens
+        return state_mgr.ssm_buffer[slot], meta.kda_cache_indices, meta.accept_lens, None
     if op == "indexer_rope_write_paged_kv":
         return state_mgr.indexer_buffer[slot], meta.slot_mapping, state_mgr.kv_buffer[slot]
     if op == "dsa_indexer_topk":
@@ -137,11 +139,17 @@ def join_aux_stream(token: tuple[Any, Any] | None, tensor: torch.Tensor) -> None
 def dsa_block_table_and_seqlens(
     ctx: ExecContext, t_len: int, phase: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build causal per-token block_table/seq_lens for prefill or reuse batch meta for decode."""
+    """Build causal per-token block_table/seq_lens for prefill/verify or reuse batch meta for decode."""
     meta = ctx.batch_meta
     assert meta is not None
-    if phase == "prefill":
-        bt = meta.block_table[:1].expand(t_len, -1).contiguous()
+    if phase in ("prefill", "verify"):
+        if meta.block_table.shape[0] == t_len:
+            bt = meta.block_table
+        elif meta.block_table.shape[0] == 1:
+            bt = meta.block_table[:1].expand(t_len, -1).contiguous()
+        else:
+            s_len = max(1, t_len // meta.block_table.shape[0])
+            bt = meta.block_table.repeat_interleave(s_len, dim=0).contiguous()
         sl = (meta.positions + 1).to(torch.int32).contiguous()
         return bt, sl
     return meta.block_table, meta.seq_lens
@@ -157,6 +165,60 @@ def prefill_lm_head_input(x: torch.Tensor, ctx: ExecContext | None) -> torch.Ten
     if meta is not None and getattr(meta, "return_all_logits", False):
         return x
     return x[-1:]
+
+
+def prepare_final_norm_input(
+    x: torch.Tensor,
+    ctx: ExecContext | None,
+    *,
+    is_prefill: bool = False,
+    has_mhc: bool = False,
+) -> torch.Tensor:
+    """Collapse mHC streams, optionally record full [T, H] hidden states for MTP, and slice prefill logits."""
+    if ctx is not None and getattr(ctx, "capture_hidden_states", False):
+        full_h = x.sum(dim=1) if (has_mhc and x.ndim == 3) else x
+        ctx.last_hidden_states = full_h
+        return prefill_lm_head_input(full_h, ctx) if is_prefill else full_h
+    out = prefill_lm_head_input(x, ctx) if is_prefill else x
+    if has_mhc and out.ndim == 3:
+        out = out.sum(dim=1)
+    return out
+
+
+def causal_conv1d_verify(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    cache_indices: torch.Tensor,
+    step_conv_state: torch.Tensor | None = None,
+    *,
+    apply_silu: bool = True,
+    phase: str = "verify",
+) -> torch.Tensor:
+    """Race-free S-step causal conv1d update for speculative verify, snapshotting per-step conv states."""
+    import lightops
+
+    b_sz = int(cache_indices.shape[0])
+    s_len = int(x.shape[0]) // max(1, b_sz)
+    if s_len == 1 and step_conv_state is None:
+        return lightops.ops.causal_conv1d_update(
+            x, conv_state, weight, cache_indices, apply_silu=apply_silu, phase=phase
+        )
+    x_3d = x.view(b_sz, s_len, -1)
+    out_3d = torch.empty_like(x_3d)
+    idx_long = cache_indices.long()
+    for t in range(s_len):
+        out_3d[:, t] = lightops.ops.causal_conv1d_update(
+            x_3d[:, t].contiguous(),
+            conv_state,
+            weight,
+            cache_indices,
+            apply_silu=apply_silu,
+            phase=phase,
+        )
+        if step_conv_state is not None:
+            step_conv_state[:, t].copy_(conv_state[idx_long])
+    return out_3d.view_as(x)
 
 
 def moe_masked_m_max(num_tokens: int) -> int:
