@@ -495,7 +495,7 @@ def _build_glm5_next_mtp_graph(cfg: CompileConfig) -> MacroGraph:
             result_name="logits",
         )
 
-    g.outputs = (logits, next_hidden)
+    g.outputs = (logits, h_out)
     return g
 
 

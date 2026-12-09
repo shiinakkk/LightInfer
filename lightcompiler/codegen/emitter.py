@@ -318,17 +318,28 @@ def _emit_phase_fn(
 
         elif op == "rms_norm":
             norm_in = in_t
-            if node.name == "final_norm":
-                if phase == "prefill" or has_mhc or len(graph.outputs) == 1:
-                    norm_in = names.fresh("lm_head_in") if in_t in output_names else in_t
-                    emit(
-                        norm_in,
-                        "_rt.prepare_final_norm_input",
-                        in_t,
-                        "ctx",
-                        f"is_prefill={phase == 'prefill'!r}",
-                        f"has_mhc={has_mhc!r}",
-                    )
+            is_final_norm = node.name == "final_norm"
+            out_is_graph_output = out_name in output_names
+            if is_final_norm and not out_is_graph_output and (phase == "prefill" or has_mhc or len(graph.outputs) == 1):
+                norm_in = names.fresh("lm_head_in") if in_t in output_names else in_t
+                emit(
+                    norm_in,
+                    "_rt.prepare_final_norm_input",
+                    in_t,
+                    "ctx",
+                    f"is_prefill={phase == 'prefill'!r}",
+                    f"has_mhc={has_mhc!r}",
+                )
+            elif is_final_norm and out_is_graph_output and has_mhc:
+                norm_in = names.fresh("mhc_collapsed") if in_t in output_names else in_t
+                emit(
+                    norm_in,
+                    "_rt.prepare_final_norm_input",
+                    in_t,
+                    "ctx",
+                    "is_prefill=False",
+                    "has_mhc=True",
+                )
             emit(
                 out_name,
                 "lightops.ops.rms_norm",
@@ -338,6 +349,14 @@ def _emit_phase_fn(
                 phase_arg,
                 label=node.name,
             )
+            if is_final_norm and not out_is_graph_output:
+                emit(
+                    out_name,
+                    "_rt.finalize_hidden_for_lm_head",
+                    out_name,
+                    "ctx",
+                    f"is_prefill={phase == 'prefill'!r}",
+                )
 
         elif op == "fused_rms_norm_fp8_quant":
             y_var, q_var, s_var = outputs[0], outputs[1], outputs[2]
@@ -407,11 +426,15 @@ def _emit_phase_fn(
                 emit(outputs, "_rt.split_last", fused_var, f"weights.meta[{splits_key!r}]")
                 probe_value = fused_var
             else:
+                gemm_in = in_t
+                if node.name == "lm_head" and phase == "prefill" and in_t in output_names:
+                    gemm_in = names.fresh("lm_head_in")
+                    emit(gemm_in, "_rt.prefill_lm_head_input", in_t, "ctx")
                 w_key = str(node.attrs["packed_weight_key"]) if node.attrs.get("horizontally_fused") else node.weights[0]
                 extra = ()
                 if node.attrs.get("use_symm_out"):
-                    extra = (symm_out_kwarg(f"{in_t}.shape[0]", f"{_weight(w_key)}.shape[0]", f"{in_t}.dtype"),)
-                emit(out_name, "lightops.ops.bf16_gemm", in_t, _weight(w_key), *extra, phase_arg, label=node.name)
+                    extra = (symm_out_kwarg(f"{gemm_in}.shape[0]", f"{_weight(w_key)}.shape[0]", f"{gemm_in}.dtype"),)
+                emit(out_name, "lightops.ops.bf16_gemm", gemm_in, _weight(w_key), *extra, phase_arg, label=node.name)
 
         elif op == "fp8_block_gemm":
             w_key = str(node.attrs["packed_weight_key"]) if node.attrs.get("horizontally_fused") else node.weights[0]

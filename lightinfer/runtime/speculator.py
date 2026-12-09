@@ -87,7 +87,7 @@ class MTP5Speculator:
 
     def __init__(self, cfg: SpecConfig) -> None:
         self.cfg = cfg
-        self._req_next_draft: dict[str, tuple[int, torch.Tensor]] = {}
+        self._req_next_draft: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self._req_draft_seq_len: dict[str, int] = {}
 
     @property
@@ -126,9 +126,10 @@ class MTP5Speculator:
             token_ids=shifted,
             hidden_states=target_hidden,
             start_pos=0,
+            last_only=True,
         )
-        d1_t = lightops.ops.sample_tokens(draft_logits[-1:], temperature=temperature)
-        self._req_next_draft[req_id] = (int(d1_t.reshape(-1)[0].item()), draft_hidden[-1:].detach())
+        d1_t = lightops.ops.sample_tokens(draft_logits[-1:], temperature=temperature).reshape(1)
+        self._req_next_draft[req_id] = (d1_t.detach().clone(), draft_hidden[-1:].detach().clone())
         self._req_draft_seq_len[req_id] = t_len
 
     def propose(self, batch: Any, runner: Any, ctx: Any) -> DraftPacket:
@@ -138,39 +139,40 @@ class MTP5Speculator:
         temperature = float(batch.get("temperature", 0.0))
         if req_id not in self._req_next_draft or k_steps <= 0:
             empty = torch.empty((1, 0), dtype=torch.long, device=runner.device)
-            return DraftPacket(draft_token_ids=empty, extra={"req_id": req_id, "draft_tokens": []})
+            return DraftPacket(draft_token_ids=empty, extra={"req_id": req_id})
 
-        d_tok, cur_h = self._req_next_draft[req_id]
-        draft_tokens: list[int] = [d_tok]
+        d_tok_t, cur_h = self._req_next_draft[req_id]
+        if not isinstance(d_tok_t, torch.Tensor):
+            d_tok_t = torch.tensor([int(d_tok_t)], dtype=torch.long, device=runner.device)
+        draft_tok_tensors: list[torch.Tensor] = [d_tok_t.reshape(1)]
         base_pos = self._req_draft_seq_len[req_id]
 
-        # Run remaining (K - 1) autoregressive draft steps without committing draft-only KV positions
+        # Run remaining (K - 1) autoregressive draft steps with zero host-device syncs
         for step in range(k_steps - 1):
-            tok_t = torch.tensor([d_tok], dtype=torch.long, device=runner.device)
             d_logits, cur_h = runner.draft_decode_step(
                 req_id=req_id,
-                token_id=tok_t,
+                token_id=d_tok_t,
                 hidden_state=cur_h,
                 pos=base_pos + step,
             )
-            next_d = lightops.ops.sample_tokens(d_logits[-1:], temperature=temperature)
-            d_tok = int(next_d.reshape(-1)[0].item())
-            draft_tokens.append(d_tok)
+            d_tok_t = lightops.ops.sample_tokens(d_logits[-1:], temperature=temperature).reshape(1)
+            draft_tok_tensors.append(d_tok_t)
 
-        draft_ids = torch.tensor([draft_tokens], dtype=torch.long, device=runner.device)
+        draft_ids = torch.cat(draft_tok_tensors, dim=0).unsqueeze(0)
         return DraftPacket(
             draft_token_ids=draft_ids,
-            extra={"req_id": req_id, "draft_tokens": draft_tokens},
+            extra={"req_id": req_id},
         )
 
     def verify(self, batch: Any, draft: DraftPacket, runner: Any, ctx: Any) -> torch.Tensor:
         del ctx
         req_id = str(batch["req_id"])
         anchor_tok = int(batch["last_token"])
-        draft_tokens: list[int] = list(draft.extra.get("draft_tokens", []))
-        verify_ids = torch.tensor(
-            [anchor_tok, *draft_tokens], dtype=torch.long, device=runner.device
-        )
+        anchor_t = torch.tensor([anchor_tok], dtype=torch.long, device=runner.device)
+        if draft.draft_token_ids.numel() > 0:
+            verify_ids = torch.cat([anchor_t, draft.draft_token_ids.reshape(-1)], dim=0)
+        else:
+            verify_ids = anchor_t
         return runner.verify_step(verify_ids, req_id=req_id)
 
     def accept_and_commit(
@@ -184,7 +186,6 @@ class MTP5Speculator:
         req_id = str(batch["req_id"])
         runner = batch["runner"]
         temperature = float(batch.get("temperature", 0.0))
-        draft_tokens: list[int] = list(draft.extra.get("draft_tokens", []))
 
         # 1. Verify draft tokens against target logits (exact greedy / rejection sampling)
         tokens_out, accept_lens, _ = lightops.ops.mtp_verify_accept(
@@ -193,7 +194,13 @@ class MTP5Speculator:
             temperature=temperature,
         )
         acc_len = int(accept_lens[0].item())
-        accepted = [int(tokens_out[0, i].item()) for i in range(acc_len)]
+        accepted_t = tokens_out[0, :acc_len]
+        accepted = [int(t) for t in accepted_t.tolist()]
+        draft_tokens = (
+            [int(t) for t in draft.draft_token_ids[0].tolist()]
+            if draft.draft_token_ids.numel() > 0
+            else []
+        )
 
         # 2. Commit target StateManagers at `accept_lens` (KDA ReplaySSM + conv1d rollback)
         commit_batch = {"req_id": req_id, "req_ids": [req_id], "accept_len": acc_len}
@@ -207,18 +214,18 @@ class MTP5Speculator:
         target_hidden = getattr(ctx, "last_hidden_states", None)
         if target_hidden is not None and runner.has_draft_model:
             prev_draft_len = self._req_draft_seq_len.get(req_id, 0)
-            ext_tokens = torch.tensor(accepted, dtype=torch.long, device=runner.device)
             ext_hidden = target_hidden[:acc_len].detach()
             draft_logits, draft_hidden = runner.draft_extend(
                 req_id=req_id,
-                token_ids=ext_tokens,
+                token_ids=accepted_t.to(dtype=torch.long),
                 hidden_states=ext_hidden,
                 start_pos=prev_draft_len,
+                last_only=True,
             )
-            d1_t = lightops.ops.sample_tokens(draft_logits[-1:], temperature=temperature)
+            d1_t = lightops.ops.sample_tokens(draft_logits[-1:], temperature=temperature).reshape(1)
             self._req_next_draft[req_id] = (
-                int(d1_t.reshape(-1)[0].item()),
-                draft_hidden[-1:].detach(),
+                d1_t.detach().clone(),
+                draft_hidden[-1:].detach().clone(),
             )
             self._req_draft_seq_len[req_id] = prev_draft_len + acc_len
 

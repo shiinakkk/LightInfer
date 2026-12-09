@@ -51,8 +51,12 @@ class KDAStateManager:
         self.conv_v_buffer: torch.Tensor | None = None
         self.conv_buffer: torch.Tensor | None = None
         self.replay_ring: torch.Tensor | None = None
-        # Per-verify-step snapshot & ReplaySSM / conv1d rollback buffers (populated by snapshot_for_spec)
+        # Static pre-allocated verify rollback buffers (fixed GPU addresses for CUDA Graph capture)
         self._spec_slots: list[int] | None = None
+        self._spec_active_b: int = 0
+        self._spec_active_s: int = 0
+        self._spec_max_b: int = 0
+        self._spec_max_s: int = 0
         self._spec_ssm_snap: torch.Tensor | None = None
         self._spec_conv_snap: dict[str, torch.Tensor] | None = None
         self._spec_ssm_steps: torch.Tensor | None = None
@@ -134,37 +138,45 @@ class KDAStateManager:
             self.conv_k_buffer[:, dst_slot].copy_(self.conv_k_buffer[:, src])
             self.conv_v_buffer[:, dst_slot].copy_(self.conv_v_buffer[:, src])
 
-    def snapshot_for_spec(self, batch: Any) -> None:
-        """Snapshot pre-verify SSM & conv1d states and prepare per-step rollback buffers."""
+    def ensure_spec_buffers(self, max_batch: int, max_steps: int) -> None:
+        """Pre-allocate fixed-address verify rollback buffers once (zero malloc during CUDA Graph)."""
         if self.ssm_buffer is None:
             return
-        if isinstance(batch, dict):
-            req_ids = batch.get("req_ids") or ([batch["req_id"]] if "req_id" in batch else [])
-            s_len = int(batch.get("num_verify_tokens", self.replay_ring_capacity))
-        else:
-            req_ids = list(getattr(batch, "req_ids", ()))
-            s_len = int(getattr(batch, "num_verify_tokens", self.replay_ring_capacity))
-        slots = [self._req_handles[rid][0] for rid in req_ids if rid in self._req_handles]
-        if not slots:
+        if (
+            self._spec_ssm_steps is not None
+            and max_batch <= self._spec_max_b
+            and max_steps <= self._spec_max_s
+        ):
             return
-        idx = torch.tensor(slots, dtype=torch.long, device=self.device)
-        b_sz = len(slots)
-        self._spec_slots = slots
-        self._spec_ssm_snap = self.ssm_buffer[:, idx].clone()
+        cap_b = max(max_batch, self._spec_max_b)
+        cap_s = max(max_steps, self._spec_max_s, self.replay_ring_capacity)
+        self._spec_max_b = cap_b
+        self._spec_max_s = cap_s
+        self._spec_ssm_snap = torch.empty(
+            (self.num_kda_layers, cap_b, self.num_heads_per_rank, self.head_dim, self.head_dim),
+            dtype=self.ssm_buffer.dtype,
+            device=self.device,
+        )
+        conv_snap_shape = (
+            self.num_kda_layers,
+            cap_b,
+            self.num_heads_per_rank * self.head_dim,
+            self.short_conv_k,
+        )
         self._spec_conv_snap = {
-            "conv_q_buffer": self.conv_q_buffer[:, idx].clone(),
-            "conv_k_buffer": self.conv_k_buffer[:, idx].clone(),
-            "conv_v_buffer": self.conv_v_buffer[:, idx].clone(),
+            "conv_q_buffer": torch.empty(conv_snap_shape, dtype=self.conv_q_buffer.dtype, device=self.device),
+            "conv_k_buffer": torch.empty(conv_snap_shape, dtype=self.conv_k_buffer.dtype, device=self.device),
+            "conv_v_buffer": torch.empty(conv_snap_shape, dtype=self.conv_v_buffer.dtype, device=self.device),
         }
         self._spec_ssm_steps = torch.empty(
-            (self.num_kda_layers, b_sz, s_len, self.num_heads_per_rank, self.head_dim, self.head_dim),
+            (self.num_kda_layers, cap_b, cap_s, self.num_heads_per_rank, self.head_dim, self.head_dim),
             dtype=self.ssm_buffer.dtype,
             device=self.device,
         )
         conv_step_shape = (
             self.num_kda_layers,
-            b_sz,
-            s_len,
+            cap_b,
+            cap_s,
             self.num_heads_per_rank * self.head_dim,
             self.short_conv_k,
         )
@@ -174,12 +186,42 @@ class KDAStateManager:
             "conv_v_buffer": torch.empty(conv_step_shape, dtype=self.conv_v_buffer.dtype, device=self.device),
         }
 
+    def snapshot_for_spec(self, batch: Any) -> None:
+        """Snapshot pre-verify SSM & conv1d states into static fixed-address rollback buffers."""
+        if self.ssm_buffer is None:
+            return
+        if isinstance(batch, dict):
+            explicit_slots = batch.get("slots")
+            req_ids = batch.get("req_ids") or ([batch["req_id"]] if "req_id" in batch else [])
+            s_len = int(batch.get("num_verify_tokens", self.replay_ring_capacity))
+        else:
+            explicit_slots = None
+            req_ids = list(getattr(batch, "req_ids", ()))
+            s_len = int(getattr(batch, "num_verify_tokens", self.replay_ring_capacity))
+        if explicit_slots is not None:
+            slots = [int(s) for s in explicit_slots]
+        else:
+            slots = [self._req_handles[rid][0] for rid in req_ids if rid in self._req_handles]
+        if not slots:
+            return
+        b_sz = len(slots)
+        self.ensure_spec_buffers(b_sz, s_len)
+        self._spec_slots = slots
+        self._spec_active_b = b_sz
+        self._spec_active_s = s_len
+        for bi, slot in enumerate(slots):
+            self._spec_ssm_snap[:, bi].copy_(self.ssm_buffer[:, slot])
+            self._spec_conv_snap["conv_q_buffer"][:, bi].copy_(self.conv_q_buffer[:, slot])
+            self._spec_conv_snap["conv_k_buffer"][:, bi].copy_(self.conv_k_buffer[:, slot])
+            self._spec_conv_snap["conv_v_buffer"][:, bi].copy_(self.conv_v_buffer[:, slot])
+
     def commit_spec(self, batch: Any, accept_lens: torch.Tensor) -> None:
         """Commit exact ReplaySSM & conv1d states at `accept_lens` and discard rejected draft steps."""
         del batch
         if self.ssm_buffer is None or not self._spec_slots:
             return
         slots = self._spec_slots
+        max_s = self._spec_active_s
         for bi, slot in enumerate(slots):
             acc = int(accept_lens[bi].item())
             if acc <= 0:
@@ -190,16 +232,14 @@ class KDAStateManager:
                     self.conv_k_buffer[:, slot].copy_(self._spec_conv_snap["conv_k_buffer"][:, bi])
                     self.conv_v_buffer[:, slot].copy_(self._spec_conv_snap["conv_v_buffer"][:, bi])
             else:
-                step_idx = min(acc, self._spec_ssm_steps.shape[2]) - 1
+                step_idx = min(acc, max_s) - 1
                 self.ssm_buffer[:, slot].copy_(self._spec_ssm_steps[:, bi, step_idx])
                 self.conv_q_buffer[:, slot].copy_(self._spec_conv_steps["conv_q_buffer"][:, bi, step_idx])
                 self.conv_k_buffer[:, slot].copy_(self._spec_conv_steps["conv_k_buffer"][:, bi, step_idx])
                 self.conv_v_buffer[:, slot].copy_(self._spec_conv_steps["conv_v_buffer"][:, bi, step_idx])
         self._spec_slots = None
-        self._spec_ssm_snap = None
-        self._spec_conv_snap = None
-        self._spec_ssm_steps = None
-        self._spec_conv_steps = None
+        self._spec_active_b = 0
+        self._spec_active_s = 0
 
     def evict_to_tier(self, handles: list[int], ctx: Any) -> None:
         return None
@@ -233,8 +273,8 @@ class KDAStateManager:
             conv_buf = getattr(self, field_name)[slot]
             if phase == "verify":
                 conv_steps = (
-                    self._spec_conv_steps[field_name][slot]
-                    if self._spec_conv_steps is not None
+                    self._spec_conv_steps[field_name][slot, : self._spec_active_b, : self._spec_active_s]
+                    if (self._spec_conv_steps is not None and self._spec_active_b > 0)
                     else None
                 )
                 return conv_buf, meta.kda_cache_indices, conv_steps
@@ -244,6 +284,10 @@ class KDAStateManager:
         if op == "kda_recurrent_decode":
             return self.ssm_buffer[slot], meta.kda_cache_indices
         if op == "kda_replayssm_verify":
-            ssm_steps = self._spec_ssm_steps[slot] if self._spec_ssm_steps is not None else None
+            ssm_steps = (
+                self._spec_ssm_steps[slot, : self._spec_active_b, : self._spec_active_s]
+                if (self._spec_ssm_steps is not None and self._spec_active_b > 0)
+                else None
+            )
             return self.ssm_buffer[slot], meta.kda_cache_indices, meta.accept_lens, ssm_steps
         return self.ssm_buffer[slot] if (layer is not None and self.ssm_buffer is not None) else self

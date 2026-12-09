@@ -174,15 +174,26 @@ def prepare_final_norm_input(
     is_prefill: bool = False,
     has_mhc: bool = False,
 ) -> torch.Tensor:
-    """Collapse mHC streams, optionally record full [T, H] hidden states for MTP, and slice prefill logits."""
+    """Collapse mHC streams and slice prefill input before final_norm unless full hidden states are needed."""
     if ctx is not None and getattr(ctx, "capture_hidden_states", False):
-        full_h = x.sum(dim=1) if (has_mhc and x.ndim == 3) else x
-        ctx.last_hidden_states = full_h
-        return prefill_lm_head_input(full_h, ctx) if is_prefill else full_h
+        return x.sum(dim=1) if (has_mhc and x.ndim == 3) else x
     out = prefill_lm_head_input(x, ctx) if is_prefill else x
     if has_mhc and out.ndim == 3:
         out = out.sum(dim=1)
     return out
+
+
+def finalize_hidden_for_lm_head(
+    normed_h: torch.Tensor,
+    ctx: ExecContext | None,
+    *,
+    is_prefill: bool = False,
+) -> torch.Tensor:
+    """Record post-final_norm hidden states for MTP when requested, then slice prefill input for lm_head."""
+    if ctx is not None and getattr(ctx, "capture_hidden_states", False):
+        ctx.last_hidden_states = normed_h
+        return prefill_lm_head_input(normed_h, ctx) if is_prefill else normed_h
+    return normed_h
 
 
 def causal_conv1d_verify(
@@ -217,7 +228,7 @@ def causal_conv1d_verify(
             phase=phase,
         )
         if step_conv_state is not None:
-            step_conv_state[:, t].copy_(conv_state[idx_long])
+            step_conv_state[:, t].copy_(torch.index_select(conv_state, 0, idx_long))
     return out_3d.view_as(x)
 
 

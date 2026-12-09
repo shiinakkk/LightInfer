@@ -186,6 +186,8 @@ class ModelRunner:
         self._req_prompt_ids: dict[str, torch.Tensor] = {}
         self._req_prefill_hidden: dict[str, torch.Tensor] = {}
         self._decode_graph_buffers: dict[int, dict[str, Any]] = {}
+        self._draft_graph_buffers: dict[int, dict[str, Any]] = {}
+        self._verify_graph_buffers: dict[int, dict[str, Any]] = {}
         self._capture_max_pages: int = 64
 
     @property
@@ -228,22 +230,38 @@ class ModelRunner:
         dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.ctx.tp_group)
         return bool(int(flag.item()) == 1)
 
+    def _clear_all_graphs(self) -> None:
+        self.cuda_graph.clear()
+        self._decode_graph_buffers.clear()
+        self._draft_graph_buffers.clear()
+        self._verify_graph_buffers.clear()
+
     def invalidate_and_recapture_graphs(self, *, recapture_graphs: bool = True) -> tuple[int, ...]:
         """Safely clear captured CUDA Graphs (releasing private graph pool) and optionally recapture."""
         prev_buckets = self.cuda_graph.captured_batch_sizes()
-        if prev_buckets:
-            self.cuda_graph.clear()
-            self._decode_graph_buffers.clear()
-        if recapture_graphs and prev_buckets and self.weights is not None and self.states:
-            recaptured = self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+        had_spec = bool(
+            self.cuda_graph.captured_draft_sizes() or self.cuda_graph.captured_verify_lengths()
+        )
+        if prev_buckets or had_spec:
+            self._clear_all_graphs()
+        if recapture_graphs and (prev_buckets or had_spec) and self.weights is not None and self.states:
+            recaptured = (
+                self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+                if prev_buckets
+                else []
+            )
+            if not prev_buckets and had_spec and self.spec_decode_active:
+                self.capture_spec_graphs(max_pages=self._capture_max_pages)
             return tuple(recaptured)
         return ()
 
     def _activate_slot_internal(self, slot: ForwardSlot, *, recapture_graphs: bool) -> tuple[int, ...]:
         prev_buckets = self.cuda_graph.captured_batch_sizes()
-        if prev_buckets:
-            self.cuda_graph.clear()
-            self._decode_graph_buffers.clear()
+        had_spec = bool(
+            self.cuda_graph.captured_draft_sizes() or self.cuda_graph.captured_verify_lengths()
+        )
+        if prev_buckets or had_spec:
+            self._clear_all_graphs()
 
         self.active_slot = slot.name
         self.forward_prefill = slot.forward_prefill
@@ -252,8 +270,14 @@ class ModelRunner:
         if slot.artifact is not None:
             self.artifact = slot.artifact
 
-        if recapture_graphs and prev_buckets and self.weights is not None and self.states:
-            recaptured = self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+        if recapture_graphs and (prev_buckets or had_spec) and self.weights is not None and self.states:
+            recaptured = (
+                self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
+                if prev_buckets
+                else []
+            )
+            if not prev_buckets and had_spec and self.spec_decode_active:
+                self.capture_spec_graphs(max_pages=self._capture_max_pages)
             return tuple(recaptured)
         return ()
 
@@ -401,8 +425,7 @@ class ModelRunner:
         recap_ok = self._tp_all_ok(recap_err is None)
         if not recap_ok:
             _lo_restore_kernel_registry(snap)
-            self.cuda_graph.clear()
-            self._decode_graph_buffers.clear()
+            self._clear_all_graphs()
             if recapture_graphs and prev_buckets and self.weights is not None and self.states:
                 try:
                     self.capture_decode_graphs(prev_buckets, max_pages=self._capture_max_pages)
@@ -578,6 +601,7 @@ class ModelRunner:
         """List currently active hot-reloaded LightOps kernels."""
         return _lo_list_hot_kernels()
 
+    @torch.inference_mode()
     def snapshot_states(self) -> dict[str, Any]:
         """Deep-clone runtime state buffers & allocation maps for deterministic A/B & node diff."""
         snap: dict[str, Any] = {
@@ -599,6 +623,7 @@ class ModelRunner:
             snap["managers"][name] = m_snap
         return snap
 
+    @torch.inference_mode()
     def restore_states(self, snapshot: dict[str, Any]) -> None:
         """Restore runtime state buffers & allocation maps from `snapshot_states()`."""
         from collections import deque
@@ -909,7 +934,211 @@ class ModelRunner:
                 "cached_num_pages": 0,
             }
             captured.append(bs)
+        if self.spec_decode_active:
+            self.capture_spec_graphs(max_pages=max_pages)
         return captured
+
+    @torch.inference_mode()
+    def capture_spec_graphs(
+        self,
+        *,
+        verify_lengths: tuple[int, ...] | None = None,
+        max_pages: int = 64,
+    ) -> dict[str, list[int]]:
+        """Capture static CUDA Graphs for companion draft decode (bs=1) and target verify (s_len)."""
+        assert self.weights is not None, "Call load_weights() first"
+        if (
+            self.device.type != "cuda"
+            or not self.cfg.cuda_graph.enable_decode_graph
+            or not self.spec_decode_active
+            or self.speculator is None
+        ):
+            return {"draft": [], "verify": []}
+
+        self._capture_max_pages = max(self._capture_max_pages, max_pages)
+        page_size = self.cfg.memory.page_size
+        act_dtype = torch.bfloat16
+        if "model.language_model.embed_tokens.weight" in self.weights:
+            emb_dt = self.weights["model.language_model.embed_tokens.weight"].dtype
+            if emb_dt in (torch.bfloat16, torch.float16, torch.float32):
+                act_dtype = emb_dt
+
+        captured_draft: list[int] = []
+        captured_verify: list[int] = []
+
+        # 1. Companion draft decode graph (bs = 1)
+        if self.draft_spec is not None and self.draft_forward_decode is not None:
+            draft_kda_dummy = 0
+            draft_paged_dummy = 0
+            for sm in self.draft_states.values():
+                dummy_fn = getattr(sm, "capture_dummy_handle", None)
+                if not callable(dummy_fn):
+                    continue
+                if getattr(sm, "is_paged", False):
+                    draft_paged_dummy = int(dummy_fn())
+                else:
+                    draft_kda_dummy = int(dummy_fn())
+
+            d_ids = torch.zeros((1,), dtype=torch.long, device=self.device)
+            d_h = torch.zeros((1, self.draft_spec.hidden_size), dtype=act_dtype, device=self.device)
+            d_pos = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            d_slot = torch.full((1,), draft_paged_dummy * page_size, dtype=torch.int32, device=self.device)
+            d_bt = torch.full((1, max_pages), draft_paged_dummy, dtype=torch.int32, device=self.device)
+            d_seq = torch.ones((1,), dtype=torch.int32, device=self.device)
+            d_kda = torch.full((1,), draft_kda_dummy, dtype=torch.int32, device=self.device)
+            d_cu = torch.tensor([0, 1], dtype=torch.int32, device=self.device)
+            d_logits = torch.empty((1, self.draft_spec.vocab_size), dtype=act_dtype, device=self.device)
+            d_out_h = torch.empty((1, self.draft_spec.hidden_size), dtype=act_dtype, device=self.device)
+
+            d_meta = BatchMeta(
+                positions=d_pos,
+                slot_mapping=d_slot,
+                block_table=d_bt,
+                seq_lens=d_seq,
+                kda_cache_indices=d_kda,
+                cu_seqlens=d_cu,
+                is_prefill=False,
+            )
+            self.ctx.batch_meta = d_meta
+            self._prepare_states_for_step(
+                {"phase": "decode", "batch_size": 1, "capturing": True},
+                states_map=self.draft_states,
+            )
+
+            def _draft_capture_fn(
+                _ids=d_ids,
+                _h=d_h,
+                _meta=d_meta,
+                _out_l=d_logits,
+                _out_h=d_out_h,
+            ) -> None:
+                self.ctx.workspace.reset()
+                self.ctx.batch_meta = _meta
+                logits, out_h = self.draft_forward_decode(
+                    _ids, _h, self.weights, self.draft_states, self.ctx
+                )
+                _out_l.copy_(logits)
+                _out_h.copy_(out_h)
+
+            self.cuda_graph.capture_draft(1, _draft_capture_fn)
+            self._draft_graph_buffers[1] = {
+                "token_ids": d_ids,
+                "hidden_state": d_h,
+                "positions": d_pos,
+                "slot_mapping": d_slot,
+                "block_table": d_bt,
+                "seq_lens": d_seq,
+                "kda_cache_indices": d_kda,
+                "logits": d_logits,
+                "out_hidden": d_out_h,
+                "max_pages": max_pages,
+                "cached_req_id": None,
+                "cached_num_pages": 0,
+            }
+            captured_draft.append(1)
+
+        # 2. Target speculative verify graph(s) (s_len = K + 1)
+        v_lens = (
+            verify_lengths
+            if verify_lengths is not None
+            else (int(self.speculator.num_verify_tokens),)
+        )
+        kda_dummy_slot = 0
+        paged_dummy = 0
+        for sm in self.states.values():
+            dummy_fn = getattr(sm, "capture_dummy_handle", None)
+            if not callable(dummy_fn):
+                continue
+            if getattr(sm, "is_paged", False):
+                paged_dummy = int(dummy_fn())
+            else:
+                kda_dummy_slot = int(dummy_fn())
+
+        # Pre-allocate fixed-address KDA rollback buffers at max(v_lens) before capturing any verify graph
+        max_v_len = max((int(v) for v in v_lens), default=0)
+        if max_v_len > 0:
+            for sm in self.states.values():
+                ensure_spec = getattr(sm, "ensure_spec_buffers", None)
+                if callable(ensure_spec):
+                    ensure_spec(1, max_v_len)
+
+        zero_acc = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        for s_len in v_lens:
+            s_len = int(s_len)
+            if s_len <= 0:
+                continue
+            step_offsets = torch.arange(s_len, dtype=torch.int32, device=self.device)
+            v_ids = torch.zeros((s_len,), dtype=torch.long, device=self.device)
+            v_pos = step_offsets.clone()
+            v_slot = (paged_dummy * page_size + step_offsets).to(torch.int32)
+            v_bt = torch.full((s_len, max_pages), paged_dummy, dtype=torch.int32, device=self.device)
+            v_seq = (step_offsets + 1).to(torch.int32)
+            v_kda = torch.full((1,), kda_dummy_slot, dtype=torch.int32, device=self.device)
+            v_logits = torch.empty((s_len, self.spec.vocab_size), dtype=act_dtype, device=self.device)
+            v_hidden = torch.empty((s_len, self.spec.hidden_size), dtype=act_dtype, device=self.device)
+
+            v_meta = BatchMeta(
+                positions=v_pos,
+                slot_mapping=v_slot,
+                block_table=v_bt,
+                seq_lens=v_seq,
+                kda_cache_indices=v_kda,
+                accept_lens=None,
+                is_prefill=False,
+            )
+
+            # Activate fixed-address rollback views on dummy slot so bind() captures them directly
+            snap_batch = {"slots": [kda_dummy_slot], "num_verify_tokens": s_len}
+            for sm in self.states.values():
+                snap_fn = getattr(sm, "snapshot_for_spec", None)
+                if callable(snap_fn):
+                    snap_fn(snap_batch)
+
+            self.ctx.batch_meta = v_meta
+            self._prepare_states_for_step({"phase": "verify", "num_tokens": s_len, "capturing": True})
+
+            def _verify_capture_fn(
+                _ids=v_ids,
+                _meta=v_meta,
+                _out_l=v_logits,
+                _out_h=v_hidden,
+            ) -> None:
+                self.ctx.workspace.reset()
+                self.ctx.capture_hidden_states = True
+                self.ctx.last_hidden_states = None
+                self.ctx.batch_meta = _meta
+                logits = self.forward_verify(_ids, self.weights, self.states, self.ctx)
+                _out_l.copy_(logits)
+                if self.ctx.last_hidden_states is not None:
+                    _out_h.copy_(self.ctx.last_hidden_states)
+
+            try:
+                self.cuda_graph.capture_verify(s_len, _verify_capture_fn)
+            finally:
+                self.ctx.capture_hidden_states = False
+                self.ctx.last_hidden_states = None
+                for sm in self.states.values():
+                    commit_fn = getattr(sm, "commit_spec", None)
+                    if callable(commit_fn):
+                        commit_fn({}, zero_acc)
+
+            self._verify_graph_buffers[s_len] = {
+                "verify_ids": v_ids,
+                "step_offsets": step_offsets,
+                "positions": v_pos,
+                "slot_mapping": v_slot,
+                "block_table": v_bt,
+                "seq_lens": v_seq,
+                "kda_cache_indices": v_kda,
+                "logits": v_logits,
+                "hidden_states": v_hidden,
+                "max_pages": max_pages,
+                "cached_req_id": None,
+                "cached_num_pages": 0,
+            }
+            captured_verify.append(s_len)
+
+        return {"draft": captured_draft, "verify": captured_verify}
 
     @torch.inference_mode()
     def decode_step(self, token_id: torch.Tensor, req_id: str = "req0") -> torch.Tensor:
@@ -973,6 +1202,46 @@ class ModelRunner:
     # Speculative Decoding (Companion Draft Extend/Decode + Target Verify)
     # ------------------------------------------------------------------
 
+    def _replay_draft_one(
+        self,
+        req_id: str,
+        tok_id: torch.Tensor,
+        hidden_row: torch.Tensor,
+        *,
+        pos: int,
+        kda_slot: int,
+        pages: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        buf = self._draft_graph_buffers[1]
+        page_size = self.cfg.memory.page_size
+        end_len = pos + 1
+        phys_slot = pages[pos // page_size] * page_size + (pos % page_size) if pages else 0
+
+        buf["token_ids"].copy_(tok_id)
+        buf["hidden_state"].copy_(hidden_row)
+        buf["positions"].fill_(pos)
+        buf["slot_mapping"].fill_(phys_slot)
+        n_pages = len(pages)
+        if n_pages > 0 and (
+            buf["cached_req_id"] != req_id or buf["cached_num_pages"] != n_pages
+        ):
+            if buf["cached_req_id"] == req_id and n_pages == buf["cached_num_pages"] + 1:
+                buf["block_table"][0, n_pages - 1].fill_(pages[-1])
+            else:
+                buf["block_table"][0, :n_pages].copy_(
+                    torch.tensor(pages, dtype=torch.int32, device=self.device)
+                )
+            buf["cached_req_id"] = req_id
+            buf["cached_num_pages"] = n_pages
+        buf["seq_lens"].fill_(end_len)
+        buf["kda_cache_indices"].fill_(kda_slot)
+        self._prepare_states_for_step(
+            {"req_id": req_id, "phase": "decode", "num_tokens": 1},
+            states_map=self.draft_states,
+        )
+        self.cuda_graph.replay_draft(1)
+        return buf["logits"], buf["out_hidden"]
+
     @torch.inference_mode()
     def draft_extend(
         self,
@@ -981,16 +1250,42 @@ class ModelRunner:
         hidden_states: torch.Tensor,
         *,
         start_pos: int,
+        last_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run companion draft model over `t_len` accepted/prompt tokens starting at `start_pos`."""
         assert self.weights is not None and self.has_draft_model
-        ids = token_ids.to(self.device, dtype=torch.long).reshape(-1)
-        h = hidden_states.to(self.device)
+        ids = (
+            token_ids.reshape(-1)
+            if (token_ids.device == self.device and token_ids.dtype == torch.long)
+            else token_ids.to(self.device, dtype=torch.long).reshape(-1)
+        )
+        h = hidden_states if hidden_states.device == self.device else hidden_states.to(self.device)
         t_len = int(ids.shape[0])
         end_len = start_pos + t_len
         page_size = self.cfg.memory.page_size
 
         kda_slot, pages = self._ensure_req_allocated(req_id, end_len, states_map=self.draft_states)
+
+        # CUDA Graph fast path: 1-token draft decode OR short causal extend (2..8 accepted tokens)
+        if (
+            self.cuda_graph.has_draft_graph(1)
+            and len(pages) <= self._draft_graph_buffers[1]["max_pages"]
+            and (t_len == 1 or (last_only and 1 < t_len <= 8))
+        ):
+            out_l: torch.Tensor | None = None
+            out_h: torch.Tensor | None = None
+            for i in range(t_len):
+                out_l, out_h = self._replay_draft_one(
+                    req_id,
+                    ids[i : i + 1],
+                    h[i : i + 1],
+                    pos=start_pos + i,
+                    kda_slot=kda_slot,
+                    pages=pages,
+                )
+            assert out_l is not None and out_h is not None
+            return out_l, out_h
+
         positions = torch.arange(start_pos, end_len, dtype=torch.int32, device=self.device)
         if pages:
             slots = [
@@ -1037,7 +1332,11 @@ class ModelRunner:
     def verify_step(self, verify_ids: torch.Tensor, *, req_id: str = "req0") -> torch.Tensor:
         """Run target `forward_verify` on `S = K + 1` candidate tokens, snapshotting states for rollback."""
         assert self.weights is not None, "Call load_weights() first"
-        ids = verify_ids.to(self.device, dtype=torch.long).reshape(-1)
+        ids = (
+            verify_ids.reshape(-1)
+            if (verify_ids.device == self.device and verify_ids.dtype == torch.long)
+            else verify_ids.to(self.device, dtype=torch.long).reshape(-1)
+        )
         s_len = int(ids.shape[0])
         base_pos = self._req_seq_len[req_id]
         end_len = base_pos + s_len
@@ -1049,6 +1348,46 @@ class ModelRunner:
             snap_fn = getattr(sm, "snapshot_for_spec", None)
             if callable(snap_fn):
                 snap_fn(snap_batch)
+
+        # CUDA Graph fast path for static verify length S = K + 1
+        if (
+            self.cuda_graph.has_verify_graph(s_len)
+            and len(pages) <= self._verify_graph_buffers[s_len]["max_pages"]
+        ):
+            buf = self._verify_graph_buffers[s_len]
+            buf["verify_ids"].copy_(ids)
+            buf["positions"].copy_(buf["step_offsets"]).add_(base_pos)
+            buf["seq_lens"].copy_(buf["step_offsets"]).add_(base_pos + 1)
+            if pages:
+                first_page_idx = base_pos // page_size
+                last_page_idx = (end_len - 1) // page_size
+                if first_page_idx == last_page_idx:
+                    base_slot = pages[first_page_idx] * page_size + (base_pos % page_size)
+                    buf["slot_mapping"].copy_(buf["step_offsets"]).add_(base_slot)
+                else:
+                    slots = [
+                        pages[p // page_size] * page_size + (p % page_size)
+                        for p in range(base_pos, end_len)
+                    ]
+                    buf["slot_mapping"].copy_(
+                        torch.tensor(slots, dtype=torch.int32, device=self.device)
+                    )
+                n_pages = len(pages)
+                if buf["cached_req_id"] != req_id or buf["cached_num_pages"] != n_pages:
+                    if buf["cached_req_id"] == req_id and n_pages == buf["cached_num_pages"] + 1:
+                        buf["block_table"][:, n_pages - 1].fill_(pages[-1])
+                    else:
+                        pages_t = torch.tensor(pages, dtype=torch.int32, device=self.device)
+                        buf["block_table"][:, :n_pages].copy_(pages_t.unsqueeze(0))
+                    buf["cached_req_id"] = req_id
+                    buf["cached_num_pages"] = n_pages
+            else:
+                buf["slot_mapping"].zero_()
+            buf["kda_cache_indices"].fill_(kda_slot)
+            self._prepare_states_for_step({"req_id": req_id, "phase": "verify", "num_tokens": s_len})
+            self.cuda_graph.replay_verify(s_len)
+            self.ctx.last_hidden_states = buf["hidden_states"]
+            return buf["logits"]
 
         positions = torch.arange(base_pos, end_len, dtype=torch.int32, device=self.device)
         if pages:
@@ -1159,7 +1498,13 @@ class ModelRunner:
                     nxt = lightops.ops.sample_tokens(logits[-1:], temperature=temperature)
                     generated.append(int(nxt.item()))
                     break
-                k_steps = min(getattr(self.speculator, "num_draft_steps", 1), remaining - 1)
+                default_k = getattr(self.speculator, "num_draft_steps", 1)
+                v_len = int(getattr(self.speculator, "num_verify_tokens", default_k + 1))
+                k_steps = (
+                    default_k
+                    if self.cuda_graph.has_verify_graph(v_len)
+                    else min(default_k, remaining - 1)
+                )
                 res = self.spec_decode_step(
                     generated[-1],
                     req_id=req_id,
