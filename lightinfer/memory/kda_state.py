@@ -152,39 +152,40 @@ class KDAStateManager:
         cap_s = max(max_steps, self._spec_max_s, self.replay_ring_capacity)
         self._spec_max_b = cap_b
         self._spec_max_s = cap_s
-        self._spec_ssm_snap = torch.empty(
-            (self.num_kda_layers, cap_b, self.num_heads_per_rank, self.head_dim, self.head_dim),
-            dtype=self.ssm_buffer.dtype,
-            device=self.device,
-        )
-        conv_snap_shape = (
-            self.num_kda_layers,
-            cap_b,
-            self.num_heads_per_rank * self.head_dim,
-            self.short_conv_k,
-        )
-        self._spec_conv_snap = {
-            "conv_q_buffer": torch.empty(conv_snap_shape, dtype=self.conv_q_buffer.dtype, device=self.device),
-            "conv_k_buffer": torch.empty(conv_snap_shape, dtype=self.conv_k_buffer.dtype, device=self.device),
-            "conv_v_buffer": torch.empty(conv_snap_shape, dtype=self.conv_v_buffer.dtype, device=self.device),
-        }
-        self._spec_ssm_steps = torch.empty(
-            (self.num_kda_layers, cap_b, cap_s, self.num_heads_per_rank, self.head_dim, self.head_dim),
-            dtype=self.ssm_buffer.dtype,
-            device=self.device,
-        )
-        conv_step_shape = (
-            self.num_kda_layers,
-            cap_b,
-            cap_s,
-            self.num_heads_per_rank * self.head_dim,
-            self.short_conv_k,
-        )
-        self._spec_conv_steps = {
-            "conv_q_buffer": torch.empty(conv_step_shape, dtype=self.conv_q_buffer.dtype, device=self.device),
-            "conv_k_buffer": torch.empty(conv_step_shape, dtype=self.conv_k_buffer.dtype, device=self.device),
-            "conv_v_buffer": torch.empty(conv_step_shape, dtype=self.conv_v_buffer.dtype, device=self.device),
-        }
+        with torch.inference_mode(False):
+            self._spec_ssm_snap = torch.empty(
+                (self.num_kda_layers, cap_b, self.num_heads_per_rank, self.head_dim, self.head_dim),
+                dtype=self.ssm_buffer.dtype,
+                device=self.device,
+            )
+            conv_snap_shape = (
+                self.num_kda_layers,
+                cap_b,
+                self.num_heads_per_rank * self.head_dim,
+                self.short_conv_k,
+            )
+            self._spec_conv_snap = {
+                "conv_q_buffer": torch.empty(conv_snap_shape, dtype=self.conv_q_buffer.dtype, device=self.device),
+                "conv_k_buffer": torch.empty(conv_snap_shape, dtype=self.conv_k_buffer.dtype, device=self.device),
+                "conv_v_buffer": torch.empty(conv_snap_shape, dtype=self.conv_v_buffer.dtype, device=self.device),
+            }
+            self._spec_ssm_steps = torch.empty(
+                (self.num_kda_layers, cap_b, cap_s, self.num_heads_per_rank, self.head_dim, self.head_dim),
+                dtype=self.ssm_buffer.dtype,
+                device=self.device,
+            )
+            conv_step_shape = (
+                self.num_kda_layers,
+                cap_b,
+                cap_s,
+                self.num_heads_per_rank * self.head_dim,
+                self.short_conv_k,
+            )
+            self._spec_conv_steps = {
+                "conv_q_buffer": torch.empty(conv_step_shape, dtype=self.conv_q_buffer.dtype, device=self.device),
+                "conv_k_buffer": torch.empty(conv_step_shape, dtype=self.conv_k_buffer.dtype, device=self.device),
+                "conv_v_buffer": torch.empty(conv_step_shape, dtype=self.conv_v_buffer.dtype, device=self.device),
+            }
 
     def snapshot_for_spec(self, batch: Any) -> None:
         """Snapshot pre-verify SSM & conv1d states into static fixed-address rollback buffers."""

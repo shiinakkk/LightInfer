@@ -209,6 +209,28 @@ def causal_conv1d_verify(
     """Race-free S-step causal conv1d update for speculative verify, snapshotting per-step conv states."""
     import lightops
 
+    if x.is_cuda and x.dtype == torch.bfloat16:
+        try:
+            import lightops._lightops_C  # noqa: F401
+
+            fn = getattr(torch.ops._lightops_C, "causal_conv1d_verify", None)
+            if fn is not None:
+                out = torch.empty_like(x)
+                w = weight.squeeze(1).contiguous() if weight.ndim == 3 else weight.contiguous()
+                fn(
+                    x.contiguous(),
+                    conv_state,
+                    w,
+                    None,
+                    cache_indices.to(torch.int32).contiguous(),
+                    step_conv_state,
+                    out,
+                    bool(apply_silu),
+                )
+                return out
+        except Exception:
+            pass
+
     b_sz = int(cache_indices.shape[0])
     s_len = int(x.shape[0]) // max(1, b_sz)
     if s_len == 1 and step_conv_state is None:
